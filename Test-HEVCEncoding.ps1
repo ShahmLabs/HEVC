@@ -13,7 +13,8 @@ Execution: Scheduled
 Trigger: \HomeLab\Media\HEVC\ValidateEncoding
 Parameters: [ValidateSet('Preview','Configure','Install','RunOnce','Status','History')]
     [string]$Mode = 'Preview'
-Dependencies: PowerShell 7, Sonarr, qBittorrent, FFmpeg
+    MemberKey defaults to unset. Pass a torrent hash/index with Preview or RunOnce to stage a single member.
+Dependencies: PowerShell 7, Sonarr, qBittorrent, FFmpeg. Member mode also uses Get-MediaQueue.ps1, MediaQueue.py, Radarr, Seerr, HEVCRollbackPolicy.ps1 and Export-HEVCRemux.ps1.
 Permissions: HEVC operator with access to the configured media and worker paths
 Inputs: Check source identity, audio and video quality before reporting validation.
 Outputs: Encode and validate staged HEVC media.
@@ -26,8 +27,10 @@ Recovery: Keep the source intact and repeat validation after resolving errors.
 [CmdletBinding()]
 param(
     [ValidateSet('Preview','Configure','Install','RunOnce','Status','History')]
-    [string]$Mode = 'Preview'
+    [string]$Mode = 'Preview',
+    [ValidatePattern('\A[0-9a-fA-F]{40}/(0|[1-9][0-9]*)\z')][string]$MemberKey
 )
+if ($MemberKey -and $Mode -notin 'Preview','RunOnce') {throw 'MemberKey requires Preview or RunOnce'}
 # MEDIA-MAINTENANCE-DRAIN-V1: legacy and direct worker admission gate.
 if ($Mode -eq 'RunOnce' -and (Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) {
     Write-Host 'DEFERRED: maintenance drain requested, no new encoding started.'
@@ -240,6 +243,7 @@ function Get-Candidates {
         $considered++
         $hash = [string]$t.hash
         if ($hash -notmatch '^[0-9a-fA-F]{40}$') { continue }
+        if (Test-Path -LiteralPath (Join-Path $StageRoot "Members\$hash")) {continue}
         $files = @(Flatten-Records (Qbit-Get "torrents/files?hash=$hash"))
         if ($files.Count -ne 1 -or [double]$files[0].progress -lt 0.999999 -or [int]$files[0].priority -le 0) { continue }
         if ([IO.Path]::GetExtension([string]$files[0].name) -ne '.mkv') { continue }
@@ -403,6 +407,173 @@ function Complete-HEVCStage([object]$Candidate,[string]$SourceHash,[string]$Hist
     Write-HEVCAtomicManifest -Path $Path -Data $Manifest
     Write-ProcessingEvent -Key $HistoryKey -Candidate $Candidate -SourceHash $SourceHash -State ([string]$Manifest.Status) -Detail ([string]$Manifest.Error)
 }
+function Invoke-ValidatedEncode($Candidate,$SourceHash,$working,$status) {
+    $target = $status.EncodedFile
+    $before = Probe-Media $Candidate.Source
+    $videos = @($before.streams | Where-Object codec_type -eq 'video')
+    Require ($videos.Count -eq 1 -and $videos[0].codec_name -eq 'h264' -and !$videos[0].disposition.attached_pic) 'Expected one playable H.264 video'
+    $streamMaps = foreach($stream in (Get-HEVCStreams $before)) { '-map'; "0:$($stream.index)" }
+    $encodeArgs = @('-hide_banner','-nostdin','-nostats','-loglevel','warning','-n','-threads','12','-i',$Candidate.Source) + $streamMaps + @('-map_metadata','0','-map_chapters','0','-c','copy','-c:v:0','libx265','-preset','medium','-crf','18','-pix_fmt','yuv420p10le','-threads:v:0','12','-x265-params','pools=12','-max_muxing_queue_size','4096',$target)
+    Write-Host "ENCODING: $($Candidate.Source)"
+    Run-FFmpeg -Arguments $encodeArgs -Log (Join-Path $working 'Encode.log')
+    Require (Test-Path -LiteralPath $target -PathType Leaf) 'Encoder produced no output file'
+    $newBytes = (Get-Item -LiteralPath $target).Length
+    $savings = ([decimal]$Candidate.OriginalBytes - $newBytes) / $Candidate.OriginalBytes
+    Require ($newBytes -gt 0) 'Encoder produced an empty output'
+    if ($savings -lt 0.10d) {
+        $percent = ($savings * 100).ToString('0.##########################',[cultureinfo]::InvariantCulture)
+        throw "Savings less than 10 percent: $percent%"
+    }
+    $after = Probe-Media $target
+    Check-Streams -Before $before -After $after
+    $audioCheck = @('-hide_banner','-nostdin','-nostats','-v','error','-xerror','-i',$target,'-map','0:a','-f','null','NUL')
+    Write-Host 'VALIDATION: Audio decoding'
+    Run-FFmpeg -Arguments $audioCheck -Log (Join-Path $working 'Audio-Decode.log')
+    $oldDuration = [double]::Parse([string]$before.format.duration,[Globalization.CultureInfo]::InvariantCulture)
+    $newDuration = [double]::Parse([string]$after.format.duration,[Globalization.CultureInfo]::InvariantCulture)
+    Require ([math]::Abs($oldDuration-$newDuration) -le 2) 'Encoded duration differs by more than two seconds'
+    # FRAME_INDEX_VMAF_STEP1_V1: match decoded frame ordinal, not source/output timestamps.
+    $inputVideo = @($before.streams | Where-Object { $_.codec_type -eq 'video' })
+    $outputVideo = @($after.streams | Where-Object { $_.codec_type -eq 'video' })
+    Require ($inputVideo.Count -eq 1 -and $outputVideo.Count -eq 1) 'Exactly one video stream required'
+    $rate = [string]$inputVideo[0].avg_frame_rate
+    Require ($rate -match '^([1-9][0-9]*)/([1-9][0-9]*)$') "Invalid source average frame rate: $rate"
+    Require ([string]$inputVideo[0].r_frame_rate -eq $rate) 'Variable-frame-rate or inconsistent source timing. Manual review required'
+    Require ([string]$outputVideo[0].avg_frame_rate -eq $rate) "Output average frame rate differs: $($outputVideo[0].avg_frame_rate)"
+    Require ([string]$outputVideo[0].r_frame_rate -eq $rate) 'Output timing requires manual review'
+    Require ([int]$inputVideo[0].width -eq [int]$outputVideo[0].width -and [int]$inputVideo[0].height -eq [int]$outputVideo[0].height) 'Video dimensions changed'
+    $vmafLog = Join-Path $working 'VMAF.log'
+    $vmafJsonPath = Join-Path $working 'vmaf.json'
+    # The worker changes directory so FFmpeg writes its JSON within this staging folder.
+    # Use the same frame-index timestamp normalization validated on S04E22.
+    $filter = "[0:v:0]setpts=N/($rate*TB),format=yuv420p10le[dist];[1:v:0]setpts=N/($rate*TB),format=yuv420p10le[ref];[dist][ref]libvmaf=log_fmt=json:log_path=vmaf.json:n_threads=12"
+    Push-Location -LiteralPath $working
+    try {
+        $vmafArgs = @('-hide_banner','-nostdin','-nostats','-loglevel','warning','-filter_complex_threads','12','-threads','6','-i',$target,'-threads','6','-i',$Candidate.Source,'-filter_complex',$filter,'-an','-sn','-dn','-f','null','NUL')
+        Write-Host 'VALIDATION: Full-frame VMAF analysis (12 threads)'
+        Run-FFmpeg -Arguments $vmafArgs -Log $vmafLog
+    } finally { Pop-Location }
+    Require (Test-Path -LiteralPath $vmafJsonPath -PathType Leaf) 'VMAF report missing in staging directory'
+    $vmaf = Get-Content -LiteralPath $vmafJsonPath -Raw | ConvertFrom-Json
+    $matchedFrames = @($vmaf.frames).Count
+    Require ($matchedFrames -gt 0) 'VMAF report contains no matched frames'
+    $score = $vmaf.pooled_metrics.vmaf.mean
+    Require (($score -is [double] -or $score -is [long]) -and [double]::IsFinite($score) -and $score -ge 0 -and $score -le 100) 'Missing or invalid VMAF score'
+    $score = [double]$score
+    # A comparison can score well even after truncation. Count decoded frames on both sides.
+    foreach ($entry in @(@{ Label='source'; File=$Candidate.Source },@{ Label='output'; File=$target })) {
+        Write-Host "VALIDATION: Counting decoded frames - $($entry.Label) (12 threads)"
+        $countText = @(& ffprobe -v error -threads 12 -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of 'default=noprint_wrappers=1:nokey=1' -i $entry.File 2>&1)
+        Require ($LASTEXITCODE -eq 0) "Frame counting failed for $($entry.Label): $($countText -join ' ')"
+        $countValue = 0L
+        Require ([int64]::TryParse(($countText -join '').Trim(),[ref]$countValue)) "Frame count unavailable for $($entry.Label)"
+        Require ($countValue -eq $matchedFrames) "Frame mismatch for $($entry.Label): decoded=$countValue VMAF=$matchedFrames"
+    }
+    Write-Host 'PASS: Source and output frame counts match VMAF'
+    $status.MatchedFrames = $matchedFrames
+    $status.FrameRate = $rate
+    $status.ValidationMethod = 'frame-index-aligned-full-video'
+    if ($score -lt 95) {
+        $status.VMAF = $score
+        throw "Frame-index-aligned VMAF below 95: $score"
+    }
+    $status.Status = 'VALIDATED_STAGED_ONLY'
+    $status.FinishedAt = (Get-Date).ToString('o')
+    $status.VMAF = [math]::Round($score,3)
+    $status.SavingsPct = [math]::Round($savings*100,2)
+    $status.EncodedBytes = $newBytes
+    $status.OriginalSHA256 = (Get-FileHash -LiteralPath $Candidate.Source -Algorithm SHA256).Hash
+    Require ($status.OriginalSHA256 -eq $SourceHash) 'Source bytes changed during encoding or validation'
+    $status.EncodedSHA256 = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+}
+
+function Get-MemberGroup([string]$Key) {
+    $rows = @(& (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -InspectStreams | ConvertFrom-Csv |
+        Where-Object Hash -eq ($Key.Split('/')[0]))
+    Require (@($rows | Where-Object MemberKey -eq $Key).Count -eq 1) 'Member missing or ambiguous'
+    foreach ($row in $rows) {
+        Require ($row.TorrentDecision -eq 'Inspect codecs' -and $row.QBitState -eq 'stoppedUP' -and
+            $row.MemberAction -in 'Encode candidate','Remux candidate','Keep original' -and
+            $row.Category -in 'sonarr','radarr' -and [long]$row.ArrFileId -gt 0 -and [long]$row.ArrOwnerId -gt 0 -and
+            [long]$row.SeerrExternalId -gt 0 -and $row.LinkCount -eq '2' -and !$row.OwnershipHold) 'Torrent group is on hold'
+    }
+    $rows | Sort-Object { [int]$_.Index }
+}
+
+function Invoke-MemberStage([string]$Key,[switch]$PreviewOnly) {
+    $group = @(Get-MemberGroup $Key)
+    $row = $group | Where-Object MemberKey -eq $Key
+    $work = Join-Path $StageRoot "Members\$($row.Hash)\$($row.Index)"
+    if ($PreviewOnly) {
+        $row | Select-Object MemberKey,Category,ArrFileId,MemberAction,Library,
+            @{n='GroupSize';e={$group.Count}},@{n='Stage';e={$work}},@{n='Exists';e={Test-Path -LiteralPath $work}}
+        return
+    }
+    . (Join-Path $PSScriptRoot 'HEVCRollbackPolicy.ps1')
+    Require (!(Test-Path -LiteralPath $work)) 'Member already staged or interrupted. Review before retrying.'
+    Require ((Get-PSDrive F).Free -gt (2 * [long]$row.Bytes + 2GB)) 'Insufficient member staging space'
+    for ($dir=[IO.DirectoryInfo]$work; $dir; $dir=$dir.Parent) {
+        if ($dir.Exists) {Require (!($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Linked stage path'}
+    }
+    $sourceHash = (Get-FileHash -LiteralPath $row.Library -Algorithm SHA256).Hash
+    if ($row.Category -eq 'sonarr') {
+        Require (!(Test-Path -LiteralPath (Join-Path $StageRoot $row.ArrFileId))) 'Episode already has a legacy stage'
+        $legacy = [pscustomobject]@{Source=$row.Library;EpisodeFileId=[int]$row.ArrFileId}
+        $legacyKey = Get-ProcessingKey $legacy $sourceHash
+        Require (!(Read-ProcessingHistory).ContainsKey($legacyKey)) 'Source already recorded by the episode worker'
+    }
+    Require (!(Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) 'Maintenance requested'
+    $null = New-Item -ItemType Directory -Path $work -ErrorAction Stop
+    $manifest = Join-Path $work 'Member.json'
+    $record = [ordered]@{Status='RUNNING';Member=$row;Group=$group;SourceSHA256=$sourceHash;Action='Keep original'}
+    Write-HEVCAtomicManifest $manifest $record
+    try {
+        $remux = $row.MemberAction -eq 'Remux candidate'
+        if ($row.MemberAction -eq 'Encode candidate') {
+            $candidate = [pscustomobject]@{Source=$row.Library;OriginalBytes=[long]$row.Bytes}
+            $result = [ordered]@{Status='RUNNING';EncodedFile=(Join-Path $work 'validated.hevc.mkv')}
+            $record.Encoding = $result
+            try {
+                Invoke-ValidatedEncode $candidate $sourceHash $work $result
+                $record.Action = 'Use encode'
+                $record.Output = $result.EncodedFile
+                $record.OutputSHA256 = $result.EncodedSHA256
+            } catch {
+                $result.Status = 'FAILED_REVIEW_REQUIRED'
+                $result.Error = $_.Exception.Message
+                $evidence = $result | ConvertTo-Json | ConvertFrom-Json
+                if (!(Test-HEVCRejection $evidence)) {throw}
+                $remux = [int]$row.ExcludedTracks -gt 0
+            }
+        }
+        if ($remux) {
+            Require (!(Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) 'Maintenance requested'
+            $dest = New-Item -ItemType Directory -Path (Join-Path $work 'Filtered')
+            $copy = & (Join-Path $PSScriptRoot 'Export-HEVCRemux.ps1') -Source $row.Library -Directory $dest.FullName
+            Require ($copy.Removed -eq [int]$row.ExcludedTracks) 'Unexpected remux track count'
+            $record.Action = 'Use remux'
+            $record.Output = $copy.Path
+            $record.OutputSHA256 = (Get-FileHash -LiteralPath $copy.Path -Algorithm SHA256).Hash
+        }
+        if ($record.Action -eq 'Keep original') {
+            Require ([int]$row.ExcludedTracks -eq 0) 'Original requires remux'
+            $record.Output = $row.Library
+            $record.OutputSHA256 = $sourceHash
+        }
+        Require ((Get-FileHash -LiteralPath $row.Library -Algorithm SHA256).Hash -eq $sourceHash) 'Source changed during staging'
+        $latest = @(Get-MemberGroup $Key)
+        Require ((ConvertTo-Json -InputObject $latest -Compress) -ceq (ConvertTo-Json -InputObject $group -Compress)) 'Torrent group changed during staging'
+        $record.Status = 'STAGED_ONLY'
+    } catch {
+        $record.Status = 'FAILED_REVIEW_REQUIRED'
+        $record.Error = $_.Exception.Message
+        throw
+    } finally {
+        Write-HEVCAtomicManifest $manifest $record
+    }
+    Write-Host "Member staged for review: $manifest"
+}
+
 function Encode-One([object]$Candidate,[string]$SourceHash,[string]$HistoryKey) {
     $working = Join-Path $StageRoot ([string]$Candidate.EpisodeFileId)
     if (Test-Path -LiteralPath $working) {
@@ -435,80 +606,7 @@ function Encode-One([object]$Candidate,[string]$SourceHash,[string]$HistoryKey) 
         $links = @(Get-HardlinkPaths $Candidate.Source)
         Require ($links.Count -eq 2 -and (Get-MediaRelative $Candidate.TorrentDownload) -in $links) 'Original hardlink pair changed'
         try { [Diagnostics.Process]::GetCurrentProcess().PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch { }
-        $before = Probe-Media $Candidate.Source
-        $streamMaps = foreach($stream in (Get-HEVCStreams $before)) { '-map'; "0:$($stream.index)" }
-        $encodeArgs = @('-hide_banner','-nostdin','-nostats','-loglevel','warning','-y','-threads','12','-i',$Candidate.Source) + $streamMaps + @('-map_metadata','0','-map_chapters','0','-c','copy','-c:v:0','libx265','-preset','medium','-crf','18','-pix_fmt','yuv420p10le','-threads:v:0','12','-x265-params','pools=12','-max_muxing_queue_size','4096',$target)
-        Write-Host "ENCODING: $($Candidate.Source)"
-        Run-FFmpeg -Arguments $encodeArgs -Log (Join-Path $working 'Encode.log')
-        Require (Test-Path -LiteralPath $target -PathType Leaf) 'Encoder produced no output file'
-        $newBytes = (Get-Item -LiteralPath $target).Length
-        $savings = ([decimal]$Candidate.OriginalBytes - $newBytes) / $Candidate.OriginalBytes
-        Require ($newBytes -gt 0) 'Encoder produced an empty output'
-        if ($savings -lt 0.10d) {
-            $percent = ($savings * 100).ToString('0.##########################',[cultureinfo]::InvariantCulture)
-            throw "Savings less than 10 percent: $percent%"
-        }
-        $after = Probe-Media $target
-        Check-Streams -Before $before -After $after
-        $audioCheck = @('-hide_banner','-nostdin','-nostats','-v','error','-xerror','-i',$target,'-map','0:a','-f','null','NUL')
-        Write-Host 'VALIDATION: Audio decoding'
-        Run-FFmpeg -Arguments $audioCheck -Log (Join-Path $working 'Audio-Decode.log')
-        $oldDuration = [double]::Parse([string]$before.format.duration,[Globalization.CultureInfo]::InvariantCulture)
-        $newDuration = [double]::Parse([string]$after.format.duration,[Globalization.CultureInfo]::InvariantCulture)
-        Require ([math]::Abs($oldDuration-$newDuration) -le 2) 'Encoded duration differs by more than two seconds'
-        # FRAME_INDEX_VMAF_STEP1_V1: match decoded frame ordinal, not source/output timestamps.
-        $inputVideo = @($before.streams | Where-Object { $_.codec_type -eq 'video' })
-        $outputVideo = @($after.streams | Where-Object { $_.codec_type -eq 'video' })
-        Require ($inputVideo.Count -eq 1 -and $outputVideo.Count -eq 1) 'Exactly one video stream required'
-        $rate = [string]$inputVideo[0].avg_frame_rate
-        Require ($rate -match '^([1-9][0-9]*)/([1-9][0-9]*)$') "Invalid source average frame rate: $rate"
-        Require ([string]$inputVideo[0].r_frame_rate -eq $rate) 'Variable-frame-rate or inconsistent source timing. Manual review required'
-        Require ([string]$outputVideo[0].avg_frame_rate -eq $rate) "Output average frame rate differs: $($outputVideo[0].avg_frame_rate)"
-        Require ([string]$outputVideo[0].r_frame_rate -eq $rate) 'Output timing requires manual review'
-        Require ([int]$inputVideo[0].width -eq [int]$outputVideo[0].width -and [int]$inputVideo[0].height -eq [int]$outputVideo[0].height) 'Video dimensions changed'
-        $vmafLog = Join-Path $working 'VMAF.log'
-        $vmafJsonPath = Join-Path $working 'vmaf.json'
-        # The worker changes directory so FFmpeg writes its JSON within this staging folder.
-        # Use the same frame-index timestamp normalization validated on S04E22.
-        $filter = "[0:v:0]setpts=N/($rate*TB),format=yuv420p10le[dist];[1:v:0]setpts=N/($rate*TB),format=yuv420p10le[ref];[dist][ref]libvmaf=log_fmt=json:log_path=vmaf.json:n_threads=12"
-        Push-Location -LiteralPath $working
-        try {
-            $vmafArgs = @('-hide_banner','-nostdin','-nostats','-loglevel','warning','-filter_complex_threads','12','-threads','6','-i',$target,'-threads','6','-i',$Candidate.Source,'-filter_complex',$filter,'-an','-sn','-dn','-f','null','NUL')
-            Write-Host 'VALIDATION: Full-frame VMAF analysis (12 threads)'
-            Run-FFmpeg -Arguments $vmafArgs -Log $vmafLog
-        } finally { Pop-Location }
-        Require (Test-Path -LiteralPath $vmafJsonPath -PathType Leaf) 'VMAF report missing in staging directory'
-        $vmaf = Get-Content -LiteralPath $vmafJsonPath -Raw | ConvertFrom-Json
-        $matchedFrames = @($vmaf.frames).Count
-        Require ($matchedFrames -gt 0) 'VMAF report contains no matched frames'
-        $score = $vmaf.pooled_metrics.vmaf.mean
-        Require (($score -is [double] -or $score -is [long]) -and [double]::IsFinite($score) -and $score -ge 0 -and $score -le 100) 'Missing or invalid VMAF score'
-        $score = [double]$score
-        # A comparison can score well even after truncation. Count decoded frames on both sides.
-        foreach ($entry in @(@{ Label='source'; File=$Candidate.Source },@{ Label='output'; File=$target })) {
-            Write-Host "VALIDATION: Counting decoded frames - $($entry.Label) (12 threads)"
-            $countText = @(& ffprobe -v error -threads 12 -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of 'default=noprint_wrappers=1:nokey=1' -i $entry.File 2>&1)
-            Require ($LASTEXITCODE -eq 0) "Frame counting failed for $($entry.Label): $($countText -join ' ')"
-            $countValue = 0L
-            Require ([int64]::TryParse(($countText -join '').Trim(),[ref]$countValue)) "Frame count unavailable for $($entry.Label)"
-            Require ($countValue -eq $matchedFrames) "Frame mismatch for $($entry.Label): decoded=$countValue VMAF=$matchedFrames"
-        }
-        Write-Host 'PASS: Source and output frame counts match VMAF'
-        $status.MatchedFrames = $matchedFrames
-        $status.FrameRate = $rate
-        $status.ValidationMethod = 'frame-index-aligned-full-video'
-        if ($score -lt 95) {
-            $status.VMAF = $score
-            throw "Frame-index-aligned VMAF below 95: $score"
-        }
-        $status.Status = 'VALIDATED_STAGED_ONLY'
-        $status.FinishedAt = (Get-Date).ToString('o')
-        $status.VMAF = [math]::Round($score,3)
-        $status.SavingsPct = [math]::Round($savings*100,2)
-        $status.EncodedBytes = $newBytes
-        $status.OriginalSHA256 = (Get-FileHash -LiteralPath $Candidate.Source -Algorithm SHA256).Hash
-        Require ($status.OriginalSHA256 -eq $SourceHash) 'Source bytes changed during encoding or validation'
-        $status.EncodedSHA256 = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+        Invoke-ValidatedEncode $Candidate $SourceHash $working $status
         Write-Host "PASS: Staged episode ID $($Candidate.EpisodeFileId). VMAF=$($status.VMAF), savings=$($status.SavingsPct)%"
         Write-Host 'Source library and torrent untouched. No disk space reclaimed until a separate guarded commit.'
     } catch {
@@ -534,6 +632,10 @@ function Invoke-Run([switch]$PreviewOnly) {
         $acquired = $mutex.WaitOne(0)
         Require $acquired 'Another media HEVC worker is already running'
         foreach ($exe in @('ffmpeg','ffprobe','fsutil')) { Require ($null -ne (Get-Command $exe -ErrorAction SilentlyContinue)) "Missing $exe" }
+        if ($MemberKey) {
+            Invoke-MemberStage -Key $MemberKey -PreviewOnly:$PreviewOnly
+            return
+        }
         Connect-Services
         $candidates = @(Get-Candidates)
         $report = [ordered]@{ Time=(Get-Date).ToString('o'); Mode= if ($PreviewOnly) {'PREVIEW'} else {'RUN_ONE_STAGED'}; CandidateCount=$candidates.Count; Candidates=@($candidates | Select-Object EpisodeFileId,TorrentName,ShareLimitEvidence,OriginalBytes,Source) }
