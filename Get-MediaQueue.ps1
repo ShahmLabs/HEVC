@@ -8,11 +8,11 @@ Probe media sequentially and hold upgrades missing protected tracks. Off by defa
 .PARAMETER CheckLibrary
 Check current ARR and Jellyfin identities, Seerr availability, season and request state. Off by default.
 .PARAMETER VerifyDuplicates
-Hash complete, single-link videos against same-sized ARR library files. This can read many gigabytes. A match does not authorize cleanup.
+Hash complete, single-link videos against same-sized ARR files. Report library links and other torrent claims. Add CheckLibrary to verify ARR, Jellyfin and Seerr. A match does not authorize cleanup.
 .EXAMPLE
 .\Get-MediaQueue.ps1 | ConvertFrom-Csv
 .EXAMPLE
-.\Get-MediaQueue.ps1 -VerifyDuplicates | ConvertFrom-Csv | Where-Object IdenticalLibrary
+.\Get-MediaQueue.ps1 -VerifyDuplicates -CheckLibrary | ConvertFrom-Csv | Where-Object IdenticalLibrary
 .NOTES
 Name: Get-MediaQueue.ps1
 Component: HEVC

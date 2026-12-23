@@ -315,12 +315,14 @@ def storage(member, ownership, by_size):
         other = fingerprint(final)
         checksum = checksum or digest(path)
         if digest(final) == checksum:
-            matches.append(final)
+            matches.append((final, other))
         if fingerprint(final) != other or fingerprint(path) != before:
             raise RuntimeError("A file changed during duplicate verification")
     # Content alone cannot establish torrent ownership, episode mapping or removal eligibility.
     if len(matches) == 1:
-        return links, size, str(matches[0]), checksum
+        target, stamp = matches[0]
+        member["duplicate_pair"] = (before, stamp)
+        return links, size, str(target), checksum
     return links, size, "", ""
 
 
@@ -451,13 +453,22 @@ def main():
             member["target"] = target
             if target:
                 claims[Path(target)] += 1
-    checks = library_checks(claims, identities, data["media"]) if data.get("checkLibrary") else {}
+    # Byte matches are evidence only. Keep them out of the ARR ownership and scheduling decisions.
+    verify_duplicates = data.get("verifyDuplicates") is True
+    review_paths = set(claims)
+    for t in torrents:
+        for member in t["files"]:
+            member["storage"] = storage(member, ownership, by_size)
+            if member["storage"][2]:
+                review_paths.add(Path(member["storage"][2]))
+    checks = library_checks(review_paths, identities, data["media"]) if data.get("checkLibrary") else {}
     sys.stdout.reconfigure(encoding="utf-8")
     out = csv.writer(sys.stdout, lineterminator="\n")
+    duplicate_columns = ["DuplicateLibraryLinks", "OtherLibraryClaims", "DuplicateLibraryCheck"] if verify_duplicates else []
     out.writerow(["Hash", "Category", "Index", "Bytes", "Download", "Library", "Evidence", "TorrentDecision",
                   "QBitState", "LinkCount", "SingleLinkBytes", "IdenticalLibrary", "DuplicateSHA256",
                   "MemberKey", "ArrOwnerId", "ArrFileId", "SeerrExternalId", "OwnershipHold",
-                  "SharingComplete", "LibraryCheck", "JellyfinId", "JellyfinCodec", "MemberProgress"])
+                  "SharingComplete", "LibraryCheck", "JellyfinId", "JellyfinCodec", "MemberProgress", *duplicate_columns])
     for t in torrents:
         age = time.time() - t["added_on"]
         ready = (t["state"] == "stoppedUP" and not t["auto_tmm"] and not t["force_start"]
@@ -514,10 +525,19 @@ def main():
         else:
             decision = "Hold for review"
         for identity, m in zip(rows, t["files"], strict=True):
+            details = ["", "", ""] if verify_duplicates else []
+            if m["storage"][2]:
+                target = Path(m["storage"][2])
+                source_stamp, library_stamp = m["duplicate_pair"]
+                if fingerprint(m["path"]) != source_stamp or fingerprint(target) != library_stamp:
+                    raise RuntimeError("A duplicate pair changed before reporting")
+                other_claims = claims[target] - int(Path(m["target"]) == target)
+                status = checks.get(target, ("Ambiguous ARR identity",))[0] if data.get("checkLibrary") else ""
+                details = [library_stamp[-1], other_claims, status]
             out.writerow([t["hash"], t["category"], m["index"], m["size"], str(m["path"]),
                           m["target"], m["evidence"], decision, t["state"],
-                          *storage(m, ownership, by_size), *identity, int(ready),
-                          *checks.get(Path(m["target"]), ("", "", "")), progress.get(identity[0], "")])
+                          *m["storage"], *identity, int(ready),
+                          *checks.get(Path(m["target"]), ("", "", "")), progress.get(identity[0], ""), *details])
 
 
 if __name__ == "__main__":
