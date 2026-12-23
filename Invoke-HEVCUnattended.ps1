@@ -13,7 +13,7 @@ Execution: Scheduled
 Trigger: \HomeLab\Media\HEVC\CoordinateEncoding
 Parameters: [ValidateSet('Preview','SelfTest','CommitReady','RunOnce','Audit','InstallTask','DisableTask','ReconcileOnly','LifecycleAudit')]
     [string]$Mode='Preview', [ValidateRange(0,2147483647)][int]$MaxCycles=0, [switch]$AuthorizeLibraryReplacement
-Dependencies: PowerShell 7, Sonarr, FFmpeg
+Dependencies: PowerShell 7, Sonarr, Radarr, Jellyfin, Seerr, qBittorrent, FFmpeg and Python
 Permissions: HEVC operator with access to the configured media and worker paths
 Inputs: Drain between transactions and validate staging evidence before replacement.
 Outputs: Coordinate unattended HEVC encoding.
@@ -53,7 +53,7 @@ $Installed=Join-Path $Root 'Invoke-HEVCUnattended.ps1'
 $Launcher=Join-Path $Root 'LaunchHEVCUnattended.vbs'
 $Logs=Join-Path 'D:\Services\HEVC' 'Logs\Unattended'
 $ExpectedWorker='F2E43007C927CE852D087F544EB8629337EF17539328F07B4C909839FA8DD396'
-$ExpectedCommit='380015A375D8CC35EECFD3887912006164BB7B1FC066F1752B059881D8D17236'
+$ExpectedCommit='219B78BFDE288B2A9FDC99F0071A2BFE5427EAA00C2AADE2C0352BEFD756ABC1'
 $SonarrBase='http://127.0.0.1:8989/api/v3'
 $SonarrConfig='D:\Docker\Volumes\sonarr\config.xml'
 $script:LogFile=$null
@@ -763,6 +763,62 @@ function Sweep-Staging([bool]$Allow,[bool]$Reconcile) {
     if ($skipped -gt 0) {Log "RECONCILIATION: reused $skipped verified commits from this run"}
     return $pending
 }
+function Get-PendingMember {
+    $members=Join-Path $StageRoot 'Members'
+    if(!(Test-Path -LiteralPath $members)){return}
+    RP-Safe $members $StageRoot
+    $groups=@(Get-ChildItem -LiteralPath $members -Force -ErrorAction Stop)
+    if(!$groups.Count){return}
+    Assert ($groups.Count -eq 1 -and $groups[0].PSIsContainer -and $groups[0].Name -cmatch '\A[a-f0-9]{40}\z') 'Unexpected member staging group'
+    RP-Safe $groups[0].FullName $StageRoot
+    $items=@(Get-ChildItem -LiteralPath $groups[0].FullName -Force -ErrorAction Stop)
+    Assert ($items.Count -eq 1 -and $items[0].PSIsContainer -and $items[0].Name -cmatch '\A(0|[1-9][0-9]*)\z') 'Unexpected member staging index'
+    $key=$groups[0].Name+'/'+$items[0].Name
+    $file=Join-Path $items[0].FullName 'Member.json'
+    RP-Safe $file $StageRoot
+    $stage=RP-Json $file
+    Assert ($stage.Status -ceq 'STAGED_ONLY' -and $stage.Member.MemberKey -ceq $key) "Review interrupted member $key"
+    return $key
+}
+function Read-MemberCommit([string]$Key) {
+    $base=Split-Path -Parent $RollbackRoot
+    $dir=Join-Path $base "Members\$Key"
+    if(!(Test-Path -LiteralPath $dir)){return}
+    $file=Join-Path $dir 'Commit.json'
+    RP-Safe $file $base
+    $receipt=RP-Json $file
+    Assert ($receipt.Member.MemberKey -ceq $Key -and $receipt.Status -cin 'AWAITING_LIBRARY_VERIFICATION','LIBRARY_VERIFIED') "Review member receipt $Key"
+    return $receipt.Status
+}
+function Invoke-MemberCycle {
+    Assert ($script:Held -and $AuthorizeLibraryReplacement.IsPresent -and $Mode -eq 'RunOnce') 'Authorized controller required'
+    Assert-MaintenanceBoundary
+    $key=Get-PendingMember
+    if(!$key){
+        $null=Invoke-Child $Worker @('-Mode','RunOnce','-NextMember')
+        Assert-MaintenanceBoundary
+        $key=Get-PendingMember
+        if(!$key){return 'None'}
+    }
+    if(!(Read-MemberCommit $key)){
+        Assert-MaintenanceBoundary
+        $null=Invoke-Child $Commit @('-Mode','Commit','-MemberKey',$key,'-AllowCommit')
+        Assert ((Read-MemberCommit $key) -eq 'AWAITING_LIBRARY_VERIFICATION') "Missing commit evidence for $key"
+    }
+    for($attempt=1;$attempt -le 3;$attempt++){
+        Assert-MaintenanceBoundary
+        try {
+            $null=Invoke-Child $Commit @('-Mode','VerifyMember','-MemberKey',$key,'-AllowCommit')
+        }catch{
+            if($_.Exception.Message -cne "Child failed with exit 75 : $Commit"){throw}
+            if($attempt -eq 3){return 'Pending'}
+            Start-Sleep -Seconds 15
+            continue
+        }
+        Assert ((Read-MemberCommit $key) -eq 'LIBRARY_VERIFIED' -and !(Get-PendingMember)) "Member verification incomplete for $key"
+        return 'Verified'
+    }
+}
 function Run-WorkerOnce {
     $before=Read-History
     $childFailure=$null
@@ -849,7 +905,25 @@ function Self-Test {
         [IO.File]::AppendAllText($file,((ConvertTo-Json $record -Compress)+"`n"),[Text.UTF8Encoding]::new($false))
         $lines=@(Get-Content -LiteralPath $file | ForEach-Object {$_ | ConvertFrom-Json})
         Assert ($lines.Count -eq 2 -and [string]$lines[-1].Status -eq 'COMMITTED') 'Journal transition self-test failed'
-        Log 'SELFTEST PASS: worker and commit hashes, journal event transition and parser'
+        $StageRoot=Join-Path $temp 'Staging'
+        $RollbackRoot=Join-Path $temp 'Rollback\Automated-HEVC'
+        $key=('a'*40)+'/0'
+        Assert (!(Get-PendingMember)) 'Unexpected pending member'
+        $work=[IO.Directory]::CreateDirectory((Join-Path $StageRoot "Members\$key"))
+        $stage=@{Status='STAGED_ONLY';Member=@{MemberKey=$key}}
+        $stage | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $work.FullName 'Member.json')
+        Assert ((Get-PendingMember) -ceq $key -and !(Read-MemberCommit $key)) 'New stage not recognized'
+        $dir=[IO.Directory]::CreateDirectory((Join-Path $temp "Rollback\Members\$key"))
+        $path=Join-Path $dir.FullName 'Commit.json'
+        $stage.Status='PREPARED'
+        $stage | ConvertTo-Json | Set-Content -LiteralPath $path
+        $rejected=$false
+        try {$null=Read-MemberCommit $key} catch {$rejected=$_.Exception.Message -like 'Review member receipt *'}
+        Assert $rejected 'Uncertain transaction accepted'
+        $stage.Status='AWAITING_LIBRARY_VERIFICATION'
+        $stage | ConvertTo-Json | Set-Content -LiteralPath $path
+        Assert ((Read-MemberCommit $key) -ceq $stage.Status) 'Pending verification not recognized'
+        Log 'SELFTEST PASS: worker and commit hashes, journal transitions and member recovery'
     } finally {Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue}
 }
 function Install-BackgroundTask {
@@ -978,6 +1052,10 @@ try {
             break
         }
         Log "CYCLE ${i}: run one eligible source, stage, validate, then guarded commit"
+        Assert-MaintenanceBoundary
+        $member=Invoke-MemberCycle
+        if($member -eq 'Pending'){Log 'DEFERRED: resume member verification on the next scheduled run';return}
+        if($member -eq 'Verified'){Invoke-PostCommitCleanup;continue}
         Assert-MaintenanceBoundary
         $madeNew=Run-WorkerOnce
         Assert-MaintenanceBoundary

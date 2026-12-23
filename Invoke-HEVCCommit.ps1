@@ -18,7 +18,7 @@ Permissions: HEVC operator with access to the configured media and worker paths
 Inputs: Verify the original and encoded files before changing the library.
 Outputs: Commit a validated episode replacement.
 Logging: Calling process output and errors
-ExitCodes: 0 on success, nonzero on failure. A maintenance deferral may return without processing.
+ExitCodes: 0 on success, nonzero on failure. 75 means member metadata is still refreshing. A maintenance deferral may return without processing.
 SideEffects: Commit may replace media and record rollback data. Authorized member commits and verification can request an ARR rescan. Authorized verification clears proven staging copies and retains evidence under rollback. Authorized retirement removes the verified rollback link after 72 hours.
 Recovery: Use the matching rollback record and original media.
 #>
@@ -502,6 +502,15 @@ function Confirm-MemberLibrary([string]$Key) {
         RP-Safe $row.Library 'F:\Media'
         Assert ((Hash $row.Library) -eq $receipt.OutputHash) 'Changed output before deferred rescan'
         Request-MemberScan $receipt $path $receiptHash
+    }
+    if($Mode -eq 'VerifyMember' -and $AllowCommit.IsPresent -and $receipt.Status -eq 'AWAITING_LIBRARY_VERIFICATION' -and
+        $row.LibraryCheck -in 'ARR file size mismatch','Jellyfin file metadata stale' -and
+        $receipt.Action -ne 'Keep original' -and $row.QBitState -eq 'stoppedUP' -and $row.SharingComplete -eq '1'){
+        $age=[datetimeoffset]::UtcNow - [datetimeoffset]$receipt.TimeUtc
+        if($age.TotalMinutes -ge 0 -and $age.TotalMinutes -lt 30){
+            Write-Host "Member metadata pending for $Key ($($row.LibraryCheck))"
+            exit 75
+        }
     }
     $archived=$row.TorrentDecision -eq 'Archive Confirmed'
     foreach($entry in $current){
