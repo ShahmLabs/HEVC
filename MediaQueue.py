@@ -11,7 +11,7 @@ Parameters: Optional verifyDuplicates input defaults to false and enables sequen
 Dependencies: Python 3.13 standard library and local ARR databases
 Permissions: Read access to the ARR databases and media volume
 Inputs: UTF-8 JSON from the PowerShell collector on stdin
-Outputs: CSV to stdout. Dispositions are review findings, never deletion instructions.
+Outputs: CSV with hash/index member keys, category-scoped ARR IDs and ownership holds. Never deletion instructions.
 Logging: Exceptions on stderr
 ExitCodes: 0 on complete inventory, nonzero on failure
 SideEffects: None
@@ -165,7 +165,13 @@ def disposition(t, member, path, dbs, seerr, ownership):
     if external not in seerr:
         return "Seerr availability unresolved", str(final)
     if int(info["fileId"]) == file_id:
-        return ("Current hard link" if path.samefile(final) else "Distinct copy"), str(final)
+        if local(info["importedPath"]) != final:
+            return "Current import path mismatch", str(final)
+        if not path.samefile(final):
+            return "Distinct copy", str(final)
+        if path == final or path.stat().st_nlink != 2:
+            return "Unexpected library links", str(final)
+        return "Current hard link", str(final)
     later = [(kind, title, data) for eid, kind, title, data in events[owner] if eid > event]
     if not later or len(later) % 2:
         return "Complex replacement history", str(final)
@@ -229,6 +235,10 @@ def main():
     torrents = data["torrents"]
     seerr = available(data["media"])
     dbs = {app: library(app) for app in ("sonarr", "radarr")}
+    owners = defaultdict(list)
+    for app, (_, _, current) in dbs.items():
+        for owner, ((_, external), file_id, final, _) in current.items():
+            owners[final].append((app, owner, file_id, external))
     by_size = defaultdict(set)
     if data.get("verifyDuplicates") is True:
         for app, (_, _, current) in dbs.items():
@@ -237,17 +247,33 @@ def main():
                 if final.is_relative_to(ROOT / folder) or final.is_relative_to(ROOT / "Final" / folder):
                     by_size[size].add(final)
     ownership = Counter()
+    hashes = set()
+    claims = Counter()
     for t in torrents:
+        digest = t["hash"].lower()
+        indices = [m["index"] for m in t["files"]]
+        if (digest in hashes or not indices or len(set(indices)) != len(indices)
+                or any(type(i) is not int or i < 0 for i in indices)):
+            raise ValueError("Ambiguous torrent or member identifier")
+        hashes.add(digest)
         for member in t["files"]:
             if member["name"].startswith("/"):
                 raise ValueError("Unexpected absolute member path")
             path = local(t["save_path"].rstrip("/") + "/" + member["name"])
             member["path"] = path
             ownership[path] += 1
+    for t in torrents:
+        for member in t["files"]:
+            evidence, target = disposition(t, member, member["path"], dbs, seerr, ownership)
+            member["evidence"] = evidence
+            member["target"] = target
+            if target:
+                claims[Path(target)] += 1
     sys.stdout.reconfigure(encoding="utf-8")
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(["Hash", "Category", "Index", "Bytes", "Download", "Library", "Evidence", "TorrentDecision",
-                  "QBitState", "LinkCount", "SingleLinkBytes", "IdenticalLibrary", "DuplicateSHA256"])
+                  "QBitState", "LinkCount", "SingleLinkBytes", "IdenticalLibrary", "DuplicateSHA256",
+                  "MemberKey", "ArrOwnerId", "ArrFileId", "SeerrExternalId", "OwnershipHold"])
     for t in torrents:
         age = time.time() - t["added_on"]
         ready = (t["state"] == "stoppedUP" and not t["auto_tmm"] and not t["force_start"]
@@ -256,22 +282,37 @@ def main():
                  and t["ratio"] >= 0 and (t["ratio"] >= 2 or age >= 14 * 86400))
         rows = []
         for m in t["files"]:
-            result, path = disposition(t, m, m["path"], dbs, seerr, ownership)
-            rows.append([t["hash"], t["category"], m["index"], m["size"], str(m["path"]), path, result])
+            target = m["target"]
+            ids = ("", "", "")
+            hold = ""
+            if target:
+                matches = owners[Path(target)]
+                if len(matches) != 1 or matches[0][0] != t["category"]:
+                    hold = "Ambiguous ARR owner"
+                else:
+                    ids = matches[0][1:]
+                if claims[Path(target)] > 1:
+                    hold = "Multiple downloads reference library file"
+            key = f"{t['hash'].lower()}/{m['index']}"
+            rows.append([key, *ids, hold])
             ready &= m["priority"] > 0 and m["progress"] == 1
-        kinds = {row[-1] for row in rows}
+        kinds = {m["evidence"] for m in t["files"]}
         if kinds == {"Archived"}:
             decision = "Archived"
         elif not ready:
             decision = "Hold for sharing or selection"
-        elif kinds == {"Current hard link"} and len({r[5] for r in rows}) == len(rows):
+        elif any(row[-1] for row in rows):
+            decision = "Hold for ownership review"
+        elif kinds == {"Current hard link"}:
             decision = "Inspect codecs"
-        elif kinds == {"Upgrade recorded"} and len({r[5] for r in rows}) == len(rows):
+        elif kinds == {"Upgrade recorded"}:
             decision = "Verify replacement media"
         else:
             decision = "Hold for review"
-        for row, member in zip(rows, t["files"], strict=True):
-            out.writerow([*row, decision, t["state"], *storage(member, ownership, by_size)])
+        for identity, m in zip(rows, t["files"], strict=True):
+            out.writerow([t["hash"], t["category"], m["index"], m["size"], str(m["path"]),
+                          m["target"], m["evidence"], decision, t["state"],
+                          *storage(m, ownership, by_size), *identity])
 
 
 if __name__ == "__main__":
