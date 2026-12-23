@@ -1,0 +1,324 @@
+<#
+.SYNOPSIS
+Commit a validated episode replacement.
+.DESCRIPTION
+Verify the original and encoded files before changing the library.
+.EXAMPLE
+Get-Help .\Invoke-HEVCCommit.ps1 -Full
+.NOTES
+Name: Invoke-HEVCCommit.ps1
+Component: HEVC
+Maintainer: HomeLab
+Execution: Operator invocation
+Trigger: Operator invocation
+Parameters: [ValidateSet('Preview','Commit','SelfTest','Install')][string]$Mode='Preview', [int]$EpisodeFileId=0, [switch]$AllowCommit
+Dependencies: PowerShell 7, Sonarr
+Permissions: HEVC operator with access to the configured media and worker paths
+Inputs: Verify the original and encoded files before changing the library.
+Outputs: Commit a validated episode replacement.
+Logging: Calling process output and errors
+ExitCodes: 0 on success, nonzero on failure. A maintenance deferral may return without processing.
+SideEffects: Commit mode can replace media and record rollback data.
+Recovery: Use the matching rollback record and original media.
+#>
+#requires -Version 7.0
+[CmdletBinding()]
+param(
+    [ValidateSet('Preview','Commit','SelfTest','Install')][string]$Mode='Preview',
+    [int]$EpisodeFileId=0,
+    [switch]$AllowCommit
+)
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+$StageRoot='F:\Media\HEVC\Staging'
+$RollbackRoot='F:\Media\HEVC\Rollback\Automated-HEVC'
+$SonarrBase='http://127.0.0.1:8989/api/v3'
+$SonarrConfig='D:\Docker\Volumes\sonarr\config.xml'
+$Root='D:\Services\HEVC\Workers'
+. (Join-Path $PSScriptRoot 'HEVCRollbackPolicy.ps1')
+
+if($Mode -in @('Preview','Commit')) {
+    $containmentModule=Join-Path $Root 'Set-HEVCProcessContainment.ps1'
+    if(-not (Test-Path -LiteralPath $containmentModule -PathType Leaf)){throw 'HEVC process-containment module missing. Refusing to launch ffprobe.'}
+    . $containmentModule
+    Initialize-HEVCProcessContainment -Role GuardedCommit -ScriptPath $PSCommandPath | Out-Null
+}
+$mutex=[Threading.Mutex]::new($false,'Local\MediaHEVCValidationWorker')
+$held=$false
+function Assert([bool]$Test,[string]$Message) { if (-not $Test) { throw $Message } }
+function Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant() }
+function LocalPath([string]$Path) {
+    if ($Path -match '^/data/(?<rel>.+)$') { return 'F:\Media\' + ($Matches.rel -replace '/','\') }
+    if ($Path -match '^F:[\\/]Media[\\/]') { return ($Path -replace '/','\') }
+    throw "Unexpected Sonarr path: $Path"
+}
+function Hardlinks([string]$Path) {
+    $lines=@(& fsutil hardlink list $Path 2>&1)
+    Assert ($LASTEXITCODE -eq 0) "fsutil failed for $Path"
+    return @($lines | ForEach-Object {([string]$_).Trim()} | Where-Object { $_.StartsWith('\') } | ForEach-Object { 'F:' + $_ })
+}
+function Probe([string]$Path) {
+    $json=@(& ffprobe -v error -show_streams -show_chapters -show_format -of json -i $Path 2>&1)
+    Assert ($LASTEXITCODE -eq 0) "ffprobe failed for $Path"
+    return ($json -join "`n" | ConvertFrom-Json -Depth 40)
+}
+. (Join-Path $PSScriptRoot 'HEVCStreamPolicy.ps1')
+function StreamsMatch($Old,$New) {
+    $a=@(Get-HEVCStreams $Old); $b=@($New.streams)
+    Assert ($a.Count -eq $b.Count) "Stream counts differ: $($a.Count) vs $($b.Count)"
+    for($i=0;$i -lt $a.Count;$i++) {
+        Assert ([string]$a[$i].codec_type -ceq [string]$b[$i].codec_type) "Stream type differs: $i"
+        if ($a[$i].codec_type -eq 'video') {
+            Assert ([string]$b[$i].codec_name -eq 'hevc') "Encoded video isn't HEVC"
+            Assert ([int]$a[$i].width -eq [int]$b[$i].width -and [int]$a[$i].height -eq [int]$b[$i].height) 'Resolution changed'
+        } else {
+            Assert ([string]$a[$i].codec_name -ceq [string]$b[$i].codec_name) "Codec differs: $i"
+        }
+        foreach($t in @('language','title','filename','mimetype')) {
+            Assert ([string]$a[$i].tags.$t -ceq [string]$b[$i].tags.$t) "Tag $t differs: $i"
+        }
+        if ($a[$i].codec_type -eq 'attachment') {
+            Assert ([int64]$a[$i].extradata_size -eq [int64]$b[$i].extradata_size) "Attachment length differs: $i"
+        }
+    }
+    Assert (@($Old.chapters).Count -eq @($New.chapters).Count) 'Chapter count differs'
+    $durationA=[double]::Parse([string]$Old.format.duration,[Globalization.CultureInfo]::InvariantCulture)
+    $durationB=[double]::Parse([string]$New.format.duration,[Globalization.CultureInfo]::InvariantCulture)
+    Assert ([math]::Abs($durationA-$durationB) -le 2) 'Duration differs by >2s'
+}
+# HEVC_SONARR_READ_RETRY_B1: GET only. Never retry a modifying operation.
+function Invoke-HEVCSonarrRead {
+    param([string]$Uri, [System.Collections.IDictionary]$Headers,
+          [int]$Attempts=7, [int]$DelaySeconds=30, [int]$TimeoutSeconds=15)
+    for ($attempt=1; $attempt -le $Attempts; $attempt++) {
+        try {
+            Invoke-RestMethod -Uri $Uri -Headers $Headers -Method Get -TimeoutSec $TimeoutSeconds -ErrorAction Stop
+            return
+        } catch {
+            $e = $_.Exception
+            $status = $null
+            $transient = $false
+            for ($cause=$e; $null -ne $cause; $cause=$cause.InnerException) {
+                $responseProperty = $cause.PSObject.Properties['Response']
+                if ($responseProperty -and $responseProperty.Value) {
+                    $statusProperty = $responseProperty.Value.PSObject.Properties['StatusCode']
+                    if ($statusProperty -and $null -ne $statusProperty.Value) { $status=[int]$statusProperty.Value }
+                }
+                if ($cause -is [System.Net.Sockets.SocketException] -and $cause.SocketErrorCode -in @('ConnectionRefused','ConnectionReset','ConnectionAborted','TimedOut','NetworkUnreachable','HostUnreachable','NetworkDown')) { $transient=$true }
+                if ($cause -is [System.TimeoutException] -or $cause -is [System.Threading.Tasks.TaskCanceledException]) { $transient=$true }
+                if ($cause -is [System.Net.Http.HttpRequestException]) {
+                    $kind=$cause.PSObject.Properties['HttpRequestError']
+                    if ($kind -and [string]$kind.Value -in @('ConnectionError','ResponseEnded')) { $transient=$true }
+                }
+            }
+            if ($null -ne $status) { $transient=$status -in @(502,503,504) }
+            if (-not $transient -or $attempt -ge $Attempts) { throw }
+            Write-Host "SONARR GET RETRY: attempt $attempt/$Attempts failed; retrying in $DelaySeconds seconds. HTTP=$status"
+            Start-Sleep -Seconds $DelaySeconds
+        }
+    }
+}
+
+function GetSonarr([int]$Id) {
+    Assert (Test-Path -LiteralPath $SonarrConfig -PathType Leaf) 'Sonarr config missing'
+    [xml]$cfg=Get-Content -LiteralPath $SonarrConfig -Raw
+    Assert (-not [string]::IsNullOrWhiteSpace([string]$cfg.Config.ApiKey)) 'Sonarr API key missing'
+    $headers=@{'X-Api-Key'=[string]$cfg.Config.ApiKey}
+    $record=Invoke-HEVCSonarrRead -Uri "$SonarrBase/episodefile/$Id" -Headers $headers
+    Assert ([int]$record.id -eq $Id) 'Sonarr episode file ID changed'
+    return @{File=$record;Headers=$headers}
+}
+function Preflight([int]$Id) {
+    Assert ($Id -gt 0) 'EpisodeFileId required'
+    $stage=Join-Path (Join-Path $StageRoot ([string]$Id)) 'Result.json'
+    Assert (Test-Path -LiteralPath $stage -PathType Leaf) "Missing validation manifest: $stage"
+    $s=Get-Content -LiteralPath $stage -Raw | Convert-HEVCRecordPath | ConvertFrom-Json -Depth 30
+    Assert ([int]$s.EpisodeFileId -eq $Id) 'Manifest episode ID mismatch'
+    Assert ([string]$s.Status -eq 'VALIDATED_STAGED_ONLY') 'Staged file not fully validated'
+    Assert ([double]$s.VMAF -ge 95) 'Insufficient full-length VMAF'
+    Assert ([double]$s.SavingsPct -ge 10) 'Insufficient savings'
+    Assert ([string]$s.SourceSHA256 -match '^[a-fA-F0-9]{64}$') 'Missing Step 2 source fingerprint'
+    Assert ([string]$s.OriginalSHA256 -match '^[a-fA-F0-9]{64}$') 'Missing original SHA256'
+    Assert ([string]$s.EncodedSHA256 -match '^[a-fA-F0-9]{64}$') 'Missing encoded SHA256'
+    Assert ([string]$s.SourceSHA256 -eq [string]$s.OriginalSHA256) 'Original SHA256 mismatch'
+    Assert ([string]$s.HistoryKey -and [string]$s.HistoryKey -match '^[0-9]+\|') 'Missing processing history identity'
+    Assert ([string]$s.EncodedFile -and [string]$s.Original) 'Manifest missing file paths'
+    $library=[IO.Path]::GetFullPath([string]$s.Original)
+    $encoded=[IO.Path]::GetFullPath([string]$s.EncodedFile)
+    $download=[IO.Path]::GetFullPath([string]$s.TorrentDownload)
+    Assert ($library.StartsWith('F:\Media\TV Shows\',[StringComparison]::OrdinalIgnoreCase)) 'Library path outside TV Shows'
+    Assert ($encoded.StartsWith((Join-Path $StageRoot ([string]$Id))+'\',[StringComparison]::OrdinalIgnoreCase)) 'Staged path outside this episode folder'
+    Assert ($download.StartsWith('F:\Media\Downloads\Complete\sonarr\',[StringComparison]::OrdinalIgnoreCase)) 'Download outside Sonarr download root'
+    foreach($p in @($library,$encoded,$download)) {
+        Assert (Test-Path -LiteralPath $p -PathType Leaf) "File missing: $p"
+        Assert (-not ((Get-Item -LiteralPath $p).Attributes -band [IO.FileAttributes]::ReparsePoint)) "Reparse point refused: $p"
+    }
+    Assert ((Hash $library) -eq ([string]$s.OriginalSHA256).ToUpperInvariant()) 'Original library changed since encoding'
+    Assert ((Hash $download) -eq ([string]$s.OriginalSHA256).ToUpperInvariant()) 'Torrent download changed'
+    Assert ((Hash $encoded) -eq ([string]$s.EncodedSHA256).ToUpperInvariant()) 'Staged output changed'
+    $links=@(Hardlinks $library)
+    Assert ($links.Count -eq 2) "Unexpected original hardlink count $($links.Count)"
+    Assert (@($links | Where-Object { $_ -ieq $library }).Count -eq 1) 'Library hardlink missing'
+    Assert (@($links | Where-Object { $_ -ieq $download }).Count -eq 1) 'Torrent hardlink missing'
+    Assert ((Get-Item -LiteralPath $library).Length -gt (Get-Item -LiteralPath $encoded).Length) 'Encoded file not smaller'
+    $calc=100*(1-((Get-Item -LiteralPath $encoded).Length/[double](Get-Item -LiteralPath $library).Length))
+    Assert ($calc -ge 10) 'Actual savings less than 10%'
+    StreamsMatch (Probe $library) (Probe $encoded)
+    $sonarr=GetSonarr $Id
+    Assert ((LocalPath ([string]$sonarr.File.path)) -ieq $library) 'Sonarr episode file path mismatch'
+    Assert ([int64]$sonarr.File.size -eq (Get-Item -LiteralPath $library).Length) 'Sonarr episode size mismatch'
+    $journal=Join-Path 'D:\Services\HEVC' 'State\ProcessingHistory.jsonl'
+    Assert (Test-Path -LiteralPath $journal -PathType Leaf) 'Processing history missing'
+    $events=@(Get-Content -LiteralPath $journal -ErrorAction Stop | Where-Object { $_.Trim() })
+    $latest=$null
+    foreach($line in $events) {
+        try {$r=$line | Convert-HEVCRecordPath | ConvertFrom-Json -ErrorAction Stop} catch {throw 'Corrupt processing history, commit refused'}
+        if ([string]$r.Key -eq [string]$s.HistoryKey) {$latest=$r}
+    }
+    Assert ($null -ne $latest -and [string]$latest.Status -eq 'VALIDATED_STAGED_ONLY') 'Latest history state is not validated'
+    Assert (([string]$latest.SourceSHA256) -eq ([string]$s.OriginalSHA256)) 'History hash disagrees with manifest'
+    return [pscustomobject]@{ Id=$Id; Stage=$stage; Manifest=$s; Library=$library; Encoded=$encoded; Download=$download; OriginalHash=([string]$s.OriginalSHA256).ToUpperInvariant(); EncodedHash=([string]$s.EncodedSHA256).ToUpperInvariant(); Savings=[math]::Round($calc,2); Sonarr=$sonarr; Journal=$journal }
+}
+function WriteReceipt([string]$Path,[object]$Data) {
+    $json=$Data | ConvertTo-Json -Depth 15
+    $temp="$Path.tmp-$([guid]::NewGuid().ToString('N'))"
+    try {
+        $bytes=[Text.UTF8Encoding]::new($false).GetBytes($json)
+        $stream=[IO.FileStream]::new($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None,4096,[IO.FileOptions]::WriteThrough)
+        try {$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)} finally {$stream.Dispose()}
+        [IO.File]::Move($temp,$Path,$true)
+    } finally {if ([IO.File]::Exists($temp)) {[IO.File]::Delete($temp)}}
+}
+function ReplaceTransaction([string]$Library,[string]$Encoded,[string]$Backup,[string]$OriginalHash,[string]$EncodedHash,[string]$Torrent,[string]$Rejected,[string]$Incoming) {
+    $replaced=$false
+    try {
+        Copy-Item -LiteralPath $Encoded -Destination $Incoming -ErrorAction Stop
+        Assert ((Hash $Incoming) -eq $EncodedHash) 'Incoming hash mismatch'
+        Assert ((Hash $Library) -eq $OriginalHash) 'Source changed before commit'
+        Assert ((Hash $Torrent) -eq $OriginalHash) 'Torrent changed before commit'
+        [IO.File]::Replace($Incoming,$Library,$Backup,$true)
+        $replaced=$true
+        Assert ((Hash $Library) -eq $EncodedHash) 'Library SHA256 mismatch after commit'
+        Assert ((Hash $Backup) -eq $OriginalHash) 'Rollback backup SHA256 mismatch'
+        Assert ((Hash $Torrent) -eq $OriginalHash) 'Torrent SHA256 changed after commit'
+        return [pscustomobject]@{Status='COMMITTED';Backup=$Backup}
+    } catch {
+        $problem=$_.Exception.Message
+        # A replace can have succeeded even if a subsequent check failed.
+        if (Test-Path -LiteralPath $Backup) {
+            if ((Hash $Backup) -eq $OriginalHash -and (Test-Path -LiteralPath $Library)) {
+                try {
+                    if ((Hash $Library) -ne $OriginalHash) {
+                        [IO.File]::Replace($Backup,$Library,$Rejected,$true)
+                    }
+                    Assert ((Hash $Library) -eq $OriginalHash) 'Rollback could not restore original hash'
+                    Assert ((Hash $Torrent) -eq $OriginalHash) 'Torrent changed during rollback'
+                    throw "COMMIT FAILED, ROLLBACK VERIFIED: $problem"
+                } catch {
+                    if ($_.Exception.Message -like 'COMMIT FAILED, ROLLBACK VERIFIED:*') {throw}
+                    throw "CRITICAL: Commit failed and rollback unverified. $problem. $($_.Exception.Message)"
+                }
+            }
+        }
+        if ($replaced) {throw "CRITICAL: Commit may have changed library and rollback backup is unavailable. $problem"}
+        throw "Commit aborted before replacement: $problem"
+    } finally {
+        if(Test-Path -LiteralPath $Incoming) {Remove-Item -LiteralPath $Incoming -Force -ErrorAction SilentlyContinue}
+    }
+}
+function SelfTest {
+    $dir=Join-Path $env:TEMP ("hevc-step3-selftest-"+[guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+    try {
+        $lib=Join-Path $dir 'library.mkv';$torrent=Join-Path $dir 'torrent.mkv';$encoded=Join-Path $dir 'encoded.mkv';$backup=Join-Path $dir 'backup.mkv';$reject=Join-Path $dir 'rejected.mkv';$incoming=Join-Path $dir 'incoming.mkv'
+        [IO.File]::WriteAllText($lib,'ORIGINAL-DATA')
+        New-Item -ItemType HardLink -Path $torrent -Target $lib -ErrorAction Stop | Out-Null
+        [IO.File]::WriteAllText($encoded,'ENCODED-DATA')
+        $origHash=Hash $lib;$encHash=Hash $encoded
+        # Existing receipt must be updated atomically without Move-Item destination collision.
+        $receiptTest=Join-Path $dir 'receipt.json'
+        WriteReceipt $receiptTest ([ordered]@{Status='PREPARED'})
+        WriteReceipt $receiptTest ([ordered]@{Status='REPLACED_POSTCHECK_PENDING'})
+        Assert ((Get-Content -LiteralPath $receiptTest -Raw | Convert-HEVCRecordPath | ConvertFrom-Json).Status -eq 'REPLACED_POSTCHECK_PENDING') 'SelfTest: receipt overwrite failed'
+        [void](ReplaceTransaction $lib $encoded $backup $origHash $encHash $torrent $reject $incoming)
+        Assert ((Hash $lib) -eq $encHash -and (Hash $torrent) -eq $origHash -and (Hash $backup) -eq $origHash) 'SelfTest: commit/hardlink/backup failed'
+        [IO.File]::Replace($backup,$lib,$reject,$true)
+        Assert ((Hash $lib) -eq $origHash -and (Hash $torrent) -eq $origHash) 'SelfTest: manual rollback failed'
+        Write-Host 'SELFTEST PASS: atomic receipt update, commit, hardlink preservation, verified rollback.'
+    } finally {Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue}
+}
+try {
+    if ($Mode -eq 'SelfTest') {SelfTest;return}
+    if ($Mode -eq 'Install') {
+        Assert ((Get-ScheduledTask -TaskPath '\HomeLab\Media\HEVC\' -TaskName 'ValidateEncoding' -ErrorAction Stop).State -eq 'Disabled') 'HEVC scheduled task must remain Disabled'
+        $worker=Join-Path $Root 'Test-HEVCEncoding.ps1'
+        Assert ((Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash -eq '030CF02CA388244AA1B61A084A95956C8C1B22BBE42C54E87C447F75102A02C5') 'Step 2 installed worker hash does not match; refusing install'
+        $dest=Join-Path $Root 'Invoke-HEVCCommit.ps1'
+        Assert (-not (Test-Path -LiteralPath $dest)) 'A commit engine is already installed; refusing overwrite'
+        SelfTest
+        Copy-Item -LiteralPath $PSCommandPath -Destination $dest -ErrorAction Stop
+        Assert ((Hash $dest) -eq (Hash $PSCommandPath)) 'Installed commit engine hash mismatch'
+        Write-Host "INSTALLED: $dest"
+        Write-Host 'Existing worker and scheduled task unchanged. Commit integration not yet enabled.'
+        return
+    }
+    Assert ((Get-ScheduledTask -TaskPath '\HomeLab\Media\HEVC\' -TaskName 'ValidateEncoding' -ErrorAction Stop).State -eq 'Disabled') 'HEVC scheduled task must remain Disabled'
+    foreach($cmd in @('ffprobe','fsutil')) {Assert ($null -ne (Get-Command $cmd -ErrorAction SilentlyContinue)) "Missing $cmd"}
+    Assert ($mutex.WaitOne(0)) 'HEVC worker or commit already active'
+    $held=$true
+    $ctx=Preflight $EpisodeFileId
+    RP-CheckExpiry $ctx.Manifest
+    Write-Host "PASS: Sonarr episode-file $EpisodeFileId, VMAF $($ctx.Manifest.VMAF), savings $($ctx.Savings)%, original SHA256, staged SHA256, torrent hardlinks, full stream checks, journal."
+    if ($Mode -eq 'Preview') {Write-Host 'PREVIEW PASSED. No media modified.';return}
+    Assert ($AllowCommit.IsPresent) 'Commit requires -AllowCommit switch'
+    $reserve=[int64](Get-Item -LiteralPath $ctx.Library).Length+[int64](Get-Item -LiteralPath $ctx.Encoded).Length+1MB
+    RP-Require ((RP-Bytes)+$reserve -le 15GB) 'Rollback reserve exhausted. Wait for verified expiry before committing.'
+    RP-CheckExpiry $ctx.Manifest
+    $backupDir=Join-Path $RollbackRoot ([string]$EpisodeFileId)
+    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    $stamp=Get-Date -Format 'yyyyMMdd-HHmmss'
+    $backup=Join-Path $backupDir ("original-$stamp.mkv")
+    $rejected=Join-Path $backupDir ("rejected-$stamp.mkv")
+    $incoming=Join-Path (Split-Path -Parent $ctx.Library) ('.hevc-incoming-'+[guid]::NewGuid().ToString('N')+'.mkv')
+    Assert ((Get-PSDrive F).Free -gt ((Get-Item -LiteralPath $ctx.Encoded).Length+1GB)) 'Insufficient free space'
+    $receiptPath=Join-Path $backupDir ("commit-$stamp.json")
+    $receipt=[ordered]@{EpisodeFileId=$EpisodeFileId;TimeUtc=[DateTime]::UtcNow.ToString('o');Status='PREPARED';Library=$ctx.Library;Torrent=$ctx.Download;Encoded=$ctx.Encoded;Backup=$backup;OriginalHash=$ctx.OriginalHash;EncodedHash=$ctx.EncodedHash;VMAF=$ctx.Manifest.VMAF;SavingsPct=$ctx.Savings;HistoryKey=$ctx.Manifest.HistoryKey}
+    WriteReceipt $receiptPath $receipt
+    try {
+        $result=ReplaceTransaction $ctx.Library $ctx.Encoded $backup $ctx.OriginalHash $ctx.EncodedHash $ctx.Download $rejected $incoming
+        $receipt.Status='REPLACED_POSTCHECK_PENDING'
+        $receipt.UpdatedUtc=[DateTime]::UtcNow.ToString('o')
+        WriteReceipt $receiptPath $receipt
+        $post=GetSonarr $EpisodeFileId
+        Assert ((LocalPath ([string]$post.File.path)) -ieq $ctx.Library) 'Sonarr record path changed after commit'
+        $receipt.Status='COMMITTED_AWAITING_SONARR_RESCAN'
+        $receipt.UpdatedUtc=[DateTime]::UtcNow.ToString('o')
+        WriteReceipt $receiptPath $receipt
+        Write-Host 'COMMITTED: HEVC library bytes verified, original torrent unchanged, original backup preserved.'
+        Write-Host "Receipt: $receiptPath"
+        Write-Host 'Sonarr and Jellyfin recognition/playback still require verification. No torrent deletion.'
+    } catch {
+        $reason=$_.Exception.Message
+        $receipt.Status='REVIEW_REQUIRED'
+        $receipt.Error=$reason
+        # Post-commit Sonarr checks must also trigger a guarded rollback.
+        if ((Test-Path -LiteralPath $backup) -and (Test-Path -LiteralPath $ctx.Library)) {
+            try {
+                if ((Hash $ctx.Library) -eq $ctx.EncodedHash -and (Hash $backup) -eq $ctx.OriginalHash) {
+                    [IO.File]::Replace($backup,$ctx.Library,$rejected,$true)
+                    Assert ((Hash $ctx.Library) -eq $ctx.OriginalHash) 'Post-check rollback original hash mismatch'
+                    Assert ((Hash $ctx.Download) -eq $ctx.OriginalHash) 'Torrent changed during rollback'
+                    $receipt.Status='ROLLED_BACK_REVIEW_REQUIRED'
+                }
+            } catch {
+                $receipt.Status='CRITICAL_ROLLBACK_FAILED'
+                $receipt.RollbackError=$_.Exception.Message
+            }
+        }
+        WriteReceipt $receiptPath $receipt
+        throw "Commit failed: $reason. Final state: $($receipt.Status). Receipt: $receiptPath"
+    }
+} finally {
+    if($held){$mutex.ReleaseMutex()}
+    $mutex.Dispose()
+}

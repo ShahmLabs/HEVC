@@ -1,0 +1,279 @@
+"""Inspect media ownership and HEVC readiness, one row per torrent member.
+
+Name: MediaQueue.py
+Component: HEVC
+Summary: Resolve qBittorrent members against Sonarr, Radarr and Seerr.
+Description: Require unique import evidence, current library membership and matching files. Hold a whole torrent when any member is unresolved.
+Maintainer: HomeLab
+Execution: Manual child process
+Trigger: Get-MediaQueue.ps1
+Parameters: Optional verifyDuplicates input defaults to false and enables sequential SHA-256 comparisons.
+Dependencies: Python 3.13 standard library and local ARR databases
+Permissions: Read access to the ARR databases and media volume
+Inputs: UTF-8 JSON from the PowerShell collector on stdin
+Outputs: CSV to stdout. Dispositions are review findings, never deletion instructions.
+Logging: Exceptions on stderr
+ExitCodes: 0 on complete inventory, nonzero on failure
+SideEffects: None
+Recovery: Refresh the inventory after resolving inconsistent metadata.
+Example: Run Get-MediaQueue.ps1 from PowerShell.
+"""
+import csv
+import hashlib
+import json
+import math
+import re
+import sqlite3
+import sys
+import time
+from collections import Counter, defaultdict
+from contextlib import closing
+from functools import cache
+from pathlib import Path, PurePosixPath
+
+ROOT = Path("F:/Media")
+VIDEO = {".mkv", ".mp4", ".avi", ".m4v", ".webm"}
+
+
+def local(path):
+    if not path.startswith("/data/") or "\\" in path or ":" in path:
+        raise ValueError("Unrecognized container path")
+    parts = PurePosixPath(path).relative_to("/data").parts
+    if not parts or ".." in parts:
+        raise ValueError("Invalid path component")
+    return ROOT.joinpath(*parts)
+
+
+def present(p, size):
+    try:
+        return (p.is_file() and p.resolve(strict=True) == p
+                and p.stat().st_size == size and size > 0)
+    except OSError:
+        return False
+
+
+def available(media):
+    states = defaultdict(list)
+    for row in media:
+        kind = row["mediaType"]
+        identifier = row["tvdbId"] if kind == "tv" else row["tmdbId"]
+        if identifier:
+            states[kind, identifier].append(row["status"])
+    return {key for key, values in states.items() if values == [5]}
+
+
+def library(app):
+    movie = app == "radarr"
+    db = Path("D:/Docker/Volumes") / app / (app + ".db")
+    imports = defaultdict(list)
+    events = defaultdict(list)
+    current = {}
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA cache_size=-2048")
+        conn.execute("BEGIN")
+        sql = """SELECT m.Id, mm.TmdbId, m.Path, f.Id, f.RelativePath, f.Size
+                 FROM Movies m JOIN MovieMetadata mm ON m.MovieMetadataId=mm.Id
+                 JOIN MovieFiles f ON m.MovieFileId=f.Id AND f.MovieId=m.Id""" if movie else """
+                 SELECT e.Id, s.TvdbId, s.Path, f.Id, f.RelativePath, f.Size
+                 FROM Episodes e JOIN Series s ON e.SeriesId=s.Id
+                 JOIN EpisodeFiles f ON e.EpisodeFileId=f.Id AND f.SeriesId=s.Id"""
+        for owner, external, folder, file_id, name, size in conn.execute(sql):
+            path = local(folder.rstrip("/") + "/" + name)
+            if not path.is_relative_to(local(folder)):
+                raise ValueError("File outside title folder")
+            current[owner] = (("movie" if movie else "tv", external), file_id, path, size)
+        key = "MovieId" if movie else "EpisodeId"
+        for event, owner, kind, digest, title, raw in conn.execute(
+                f"SELECT Id,{key},EventType,DownloadId,SourceTitle,Data FROM History "
+                "WHERE EventType IN (3,5) ORDER BY Id"):
+            info = json.loads(raw)
+            info["downloadHash"] = (digest or "").lower()
+            events[owner].append((event, kind, title, info))
+            source = info.get("droppedPath", "")
+            if kind == 3 and digest and source.startswith("/data/"):
+                imports[digest.lower(), local(source)].append((owner, event, info))
+    return imports, events, current
+
+
+@cache
+def processing_history():
+    latest = {}
+    with Path("D:/Services/HEVC/State/ProcessingHistory.jsonl").open(encoding="utf-8-sig") as stream:
+        for line in stream:
+            if line.strip():
+                record = json.loads(line)
+                latest[record["Key"]] = record
+    return latest
+
+
+def recorded_encode(info, size):
+    fid = int(info["fileId"])
+    root = ROOT / "HEVC"
+    receipts = list((root / "Rollback/Automated-HEVC" / str(fid)).glob("commit-*.json"))
+    manifest = root / "Staging" / str(fid) / "Result.json"
+    if len(receipts) != 1 or not manifest.is_file():
+        return False
+    result, commit = (json.loads(p.read_text(encoding="utf-8-sig")) for p in (manifest, receipts[0]))
+    source = local(info["importedPath"])
+    original = result["SourceSHA256"]
+    encoded = result["EncodedSHA256"]
+    key = f"{fid}|{original}|{str(source).lower()}"
+    history = processing_history().get(key)
+    return bool(history and history["Status"] == commit["Status"] == "COMMITTED"
+                and commit.get("SonarrVerifiedUtc") and result["Status"] == "VALIDATED_STAGED_ONLY"
+                and all(int(r["EpisodeFileId"]) == fid for r in (history, result, commit))
+                and key == result["HistoryKey"] == commit["HistoryKey"]
+                and all(Path(p) == source for p in (history["Source"], result["Original"], commit["Library"]))
+                and info["downloadHash"] == history["TorrentHash"].lower() == result["TorrentHash"].lower()
+                and info["downloadHash"] and re.fullmatch("[0-9A-Fa-f]{64}", original)
+                and original == history["SourceSHA256"] == result["OriginalSHA256"] == commit["OriginalHash"]
+                and re.fullmatch("[0-9A-Fa-f]{64}", encoded) and encoded == commit["EncodedHash"]
+                and encoded != original and result["EncodedBytes"] == size and 0 < size < int(info["size"])
+                and result["MatchedFrames"] > 0 and result["VMAF"] == commit["VMAF"]
+                and result["SavingsPct"] == commit["SavingsPct"])
+
+
+def disposition(t, member, path, dbs, seerr, ownership):
+    if "HEVCArchived" in [tag.strip() for tag in (t["tags"] or "").split(",")]:
+        return "Archived" if member["priority"] == 0 and not path.exists() and not t["category"] and t["state"] in ("stoppedUP", "stoppedDL", "missingFiles") else "Check archive", ""
+    if ownership[path] != 1:
+        return "Shared torrent path", ""
+    if not present(path, member["size"]):
+        return "Missing or changed download", ""
+    if path.suffix.lower() not in VIDEO:
+        return "Extra file", ""
+    app = t["category"]
+    if app not in dbs:
+        return "Unmanaged category", ""
+    allowed = (ROOT / "Downloads/Complete" / app, ROOT / "Torrenting/Seerr/Complete" / app)
+    if not any(path.is_relative_to(folder) for folder in allowed):
+        return "Unexpected download root", ""
+    imports, events, current = dbs[app]
+    links = imports[t["hash"].lower(), path]
+    if len(links) != 1:
+        return "No unique import", ""
+    owner, event, info = links[0]
+    if owner not in current or int(info.get("size") or 0) != member["size"]:
+        return "Import size or owner mismatch", ""
+    external, file_id, final, size = current[owner]
+    folder = "TV Shows" if app == "sonarr" else "Movies"
+    if not (final.is_relative_to(ROOT / folder) or final.is_relative_to(ROOT / "Final" / folder)):
+        return "Unexpected library root", ""
+    if not present(final, size):
+        return "Missing or changed library", str(final)
+    if external not in seerr:
+        return "Seerr availability unresolved", str(final)
+    if int(info["fileId"]) == file_id:
+        return ("Current hard link" if path.samefile(final) else "Distinct copy"), str(final)
+    later = [(kind, title, data) for eid, kind, title, data in events[owner] if eid > event]
+    if not later or len(later) % 2:
+        return "Complex replacement history", str(final)
+    seen = {int(info["fileId"])}
+    for i in range(0, len(later), 2):
+        (delete, removed, detail), (new, _, replacement) = later[i:i+2]
+        if (delete, new) != (5, 3):
+            return "Complex replacement history", str(final)
+        removed_size = int(detail.get("size") or 0)
+        if (detail.get("reason") != "Upgrade" or removed != info["importedPath"]
+                or int(replacement["fileId"]) in seen or removed_size <= 0
+                or (removed_size != int(info["size"])
+                    and not (app == "sonarr" and recorded_encode(info, removed_size)))):
+            return "Unverified replacement", str(final)
+        seen.add(int(replacement["fileId"]))
+        info = replacement
+    if (int(info["fileId"]) != file_id or local(info["importedPath"]) != final
+            or int(info["size"]) != size):
+        return "Unverified replacement", str(final)
+    return "Upgrade recorded", str(final)
+
+
+def fingerprint(path):
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_nlink
+
+
+def digest(path):
+    with path.open("rb", buffering=0) as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def storage(member, ownership, by_size):
+    path, size = member["path"], member["size"]
+    if member["progress"] != 1 or not present(path, size):
+        return "", 0, "", ""
+    before = fingerprint(path)
+    links = before[-1]
+    if links != 1 or ownership[path] != 1:
+        return links, 0, "", ""
+    candidates = by_size.get(size, ()) if path.suffix.lower() in VIDEO else ()
+    checksum = ""
+    matches = []
+    for final in candidates:
+        if not present(final, size) or path.samefile(final):
+            continue
+        other = fingerprint(final)
+        checksum = checksum or digest(path)
+        if digest(final) == checksum:
+            matches.append(final)
+        if fingerprint(final) != other or fingerprint(path) != before:
+            raise RuntimeError("A file changed during duplicate verification")
+    # Content alone cannot establish torrent ownership, episode mapping or removal eligibility.
+    if len(matches) == 1:
+        return links, size, str(matches[0]), checksum
+    return links, size, "", ""
+
+
+def main():
+    data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+    torrents = data["torrents"]
+    seerr = available(data["media"])
+    dbs = {app: library(app) for app in ("sonarr", "radarr")}
+    by_size = defaultdict(set)
+    if data.get("verifyDuplicates") is True:
+        for app, (_, _, current) in dbs.items():
+            folder = "TV Shows" if app == "sonarr" else "Movies"
+            for _, _, final, size in current.values():
+                if final.is_relative_to(ROOT / folder) or final.is_relative_to(ROOT / "Final" / folder):
+                    by_size[size].add(final)
+    ownership = Counter()
+    for t in torrents:
+        for member in t["files"]:
+            if member["name"].startswith("/"):
+                raise ValueError("Unexpected absolute member path")
+            path = local(t["save_path"].rstrip("/") + "/" + member["name"])
+            member["path"] = path
+            ownership[path] += 1
+    sys.stdout.reconfigure(encoding="utf-8")
+    out = csv.writer(sys.stdout, lineterminator="\n")
+    out.writerow(["Hash", "Category", "Index", "Bytes", "Download", "Library", "Evidence", "TorrentDecision",
+                  "QBitState", "LinkCount", "SingleLinkBytes", "IdenticalLibrary", "DuplicateSHA256"])
+    for t in torrents:
+        age = time.time() - t["added_on"]
+        ready = (t["state"] == "stoppedUP" and not t["auto_tmm"] and not t["force_start"]
+                 and t["amount_left"] == 0 and t["progress"] == 1
+                 and t["added_on"] > 0 and age >= 0 and math.isfinite(t["ratio"])
+                 and t["ratio"] >= 0 and (t["ratio"] >= 2 or age >= 14 * 86400))
+        rows = []
+        for m in t["files"]:
+            result, path = disposition(t, m, m["path"], dbs, seerr, ownership)
+            rows.append([t["hash"], t["category"], m["index"], m["size"], str(m["path"]), path, result])
+            ready &= m["priority"] > 0 and m["progress"] == 1
+        kinds = {row[-1] for row in rows}
+        if kinds == {"Archived"}:
+            decision = "Archived"
+        elif not ready:
+            decision = "Hold for sharing or selection"
+        elif kinds == {"Current hard link"} and len({r[5] for r in rows}) == len(rows):
+            decision = "Inspect codecs"
+        elif kinds == {"Upgrade recorded"} and len({r[5] for r in rows}) == len(rows):
+            decision = "Verify replacement media"
+        else:
+            decision = "Hold for review"
+        for row, member in zip(rows, t["files"], strict=True):
+            out.writerow([*row, decision, t["state"], *storage(member, ownership, by_size)])
+
+
+if __name__ == "__main__":
+    main()
+

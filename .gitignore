@@ -1,0 +1,14 @@
+# Local runtime state and credentials
+/Configuration/
+/State/
+/Logs/
+/Staging/
+/Rollback/
+*.clixml
+*Credential*.xml
+*.log
+.env
+.env.*
+__pycache__/
+*.pyc
+SCRATCH.md

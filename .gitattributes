@@ -1,0 +1,4 @@
+# Preserve byte-identical worker hashes across checkouts.
+*.ps1 -text diff
+*.vbs -text diff
+*.py -text diff
