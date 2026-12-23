@@ -13,13 +13,13 @@ Execution: Operator invocation
 Trigger: Operator invocation
 Parameters: [ValidateSet('Preview','Commit','VerifyMember','SelfTest','Install')][string]$Mode='Preview', [int]$EpisodeFileId=0, [switch]$AllowCommit
     MemberKey defaults to unset. Use a hash/index instead of EpisodeFileId for a staged member. VerifyMember is read-only unless AllowCommit is set.
-Dependencies: PowerShell 7, Sonarr, ffprobe. Member commits also require Get-MediaQueue.ps1 and Export-HEVCRemux.ps1.
+Dependencies: PowerShell 7, Sonarr, ffprobe. Member commits also use Radarr, Get-MediaQueue.ps1 and Export-HEVCRemux.ps1.
 Permissions: HEVC operator with access to the configured media and worker paths
 Inputs: Verify the original and encoded files before changing the library.
 Outputs: Commit a validated episode replacement.
 Logging: Calling process output and errors
 ExitCodes: 0 on success, nonzero on failure. A maintenance deferral may return without processing.
-SideEffects: Commit mode can replace media and record rollback data.
+SideEffects: Commit may replace media and record rollback data. Authorized member commits and verification can request an ARR rescan for the changed title.
 Recovery: Use the matching rollback record and original media.
 #>
 #requires -Version 7.0
@@ -363,6 +363,71 @@ function Invoke-MemberCommit([string]$Key) {
         throw
     }
     Write-Host "Member pending library verification. Torrent retained: $path"
+    if($replace){
+        $receiptHash=Hash $path
+        $pending=RP-Json $path
+        Assert ($pending.StageSHA256 -eq $stageHash -and $pending.Member.MemberKey -eq $Key -and
+            $pending.OutputHash -eq $m.OutputSHA256) 'Pending transaction changed before rescan'
+        Request-MemberScan $pending $path $receiptHash
+    }
+}
+
+function Get-MemberScanTarget($Row,$File,$Owner) {
+    Assert ([int]$Row.ArrFileId -gt 0 -and [int]$Row.ArrOwnerId -gt 0 -and
+        [int]$File.id -eq [int]$Row.ArrFileId -and [int]$Owner.id -eq [int]$Row.ArrOwnerId -and
+        $Owner.hasFile -eq $true -and (LocalPath $File.path) -ieq $Row.Library) 'ARR file or owner changed before rescan'
+    if($Row.Category -eq 'sonarr'){
+        Assert ([int]$Owner.episodeFileId -eq [int]$File.id -and [int]$File.seriesId -gt 0 -and
+            [int]$File.seriesId -eq [int]$Owner.seriesId) 'Sonarr episode or series changed'
+        return @{name='RescanSeries';seriesId=[int]$File.seriesId}
+    }
+    Assert ($Row.Category -eq 'radarr' -and [int]$Owner.movieFileId -eq [int]$File.id -and
+        [int]$File.movieId -eq [int]$Owner.id -and [int]$Owner.tmdbId -eq [int]$Row.SeerrExternalId) 'Radarr movie changed'
+    return @{name='RescanMovie';movieId=[int]$Owner.id}
+}
+
+function Request-MemberScan($Receipt,[string]$Path,[string]$ReceiptHash) {
+    if($Receipt.Status -ne 'AWAITING_LIBRARY_VERIFICATION' -or $Receipt.Action -eq 'Keep original' -or
+        $Receipt.PSObject.Properties['Rescan']){return}
+    Assert ($AllowCommit.IsPresent -and $Mode -in 'Commit','VerifyMember') 'Rescan requires commit authorization'
+    $row=$Receipt.Member
+    if($row.Category -eq 'sonarr'){
+        $base=$SonarrBase
+        $config=$SonarrConfig
+        $fileType='episodefile'
+        $ownerType='episode'
+    }else{
+        Assert ($row.Category -eq 'radarr') 'Unsupported rescan category'
+        $base='http://127.0.0.1:7878/api/v3'
+        $config='D:\Docker\Volumes\radarr\config.xml'
+        $fileType='moviefile'
+        $ownerType='movie'
+    }
+    [xml]$cfg=Get-Content -LiteralPath $config -Raw
+    Assert (![string]::IsNullOrWhiteSpace($cfg.Config.ApiKey)) 'ARR credential unavailable'
+    $options=@{Headers=@{'X-Api-Key'=[string]$cfg.Config.ApiKey};TimeoutSec=15;MaximumRedirection=0;ErrorAction='Stop'}
+    $file=Invoke-RestMethod @options -Method Get -Uri "$base/$fileType/$([int]$row.ArrFileId)"
+    $owner=Invoke-RestMethod @options -Method Get -Uri "$base/$ownerType/$([int]$row.ArrOwnerId)"
+    $target=Get-MemberScanTarget $row $file $owner
+    $commands=Invoke-RestMethod @options -Method Get -Uri "$base/command"
+    foreach($command in $commands){
+        if($command.status -in 'queued','started','running' -and
+            $command.name -in 'RescanSeries','RefreshSeries','RescanMovie','RefreshMovie'){
+            Write-Host 'ARR scan already in progress. Leave verification pending.'
+            return
+        }
+    }
+    Assert (!(Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) 'Maintenance requested'
+    Assert ((Hash $Path) -eq $ReceiptHash) 'Receipt changed before rescan'
+    # Record intent first. A timeout after submission must never duplicate the POST.
+    $scan=[ordered]@{Target=$target;RequestedUtc=[datetime]::UtcNow.ToString('o');CommandId=$null}
+    $Receipt | Add-Member -NotePropertyName Rescan -NotePropertyValue $scan
+    WriteReceipt $Path $Receipt
+    $response=Invoke-RestMethod @options -Method Post -Uri "$base/command" -ContentType 'application/json' -Body ($target|ConvertTo-Json -Compress)
+    Assert ([long]$response.id -gt 0 -and $response.name -eq $target.name) 'Unconfirmed ARR rescan. Check command history.'
+    $scan.CommandId=[long]$response.id
+    WriteReceipt $Path $Receipt
+    Write-Host "Requested $($target.name), command $($response.id). Library verification remains pending."
 }
 
 function Confirm-MemberLibrary([string]$Key) {
@@ -384,14 +449,20 @@ function Confirm-MemberLibrary([string]$Key) {
     Assert (!(Compare-Object @($stage.Member) @($receipt.Member) -Property $fields -CaseSensitive)) 'Receipt identity mismatch'
     $current=@(& (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -CheckLibrary | ConvertFrom-Csv | Where-Object Hash -eq $torrentHash)
     Assert ($current.Count -eq $stage.Group.Count -and !(Compare-Object $current $stage.Group -Property $fields -CaseSensitive)) 'Torrent membership or ARR ownership changed'
+    $matched=@($current | Where-Object MemberKey -eq $Key)
+    Assert ($matched.Count -eq 1) 'Member absent or ambiguous'
+    $row=$matched[0]
+    if($AllowCommit.IsPresent -and $receipt.Status -eq 'AWAITING_LIBRARY_VERIFICATION' -and
+        $row.LibraryCheck -eq 'ARR file size mismatch' -and !$receipt.PSObject.Properties['Rescan']){
+        RP-Safe $row.Library 'F:\Media'
+        Assert ((Hash $row.Library) -eq $receipt.OutputHash) 'Changed output before deferred rescan'
+        Request-MemberScan $receipt $path $receiptHash
+    }
     foreach($entry in $current){
         Assert ($entry.SharingComplete -eq '1' -and $entry.QBitState -eq 'stoppedUP' -and !$entry.OwnershipHold -and
             $entry.LibraryCheck -in 'Matched','Matched by series, numbering and title' -and $entry.JellyfinId -and
             $entry.Evidence -in 'Current hard link','Distinct copy') 'Sharing, import, Seerr or Jellyfin check pending'
     }
-    $matched=@($current | Where-Object MemberKey -eq $Key)
-    Assert ($matched.Count -eq 1) 'Member absent or ambiguous'
-    $row=$matched[0]
     $library=$row.Library
     $torrent=$row.Download
     RP-Safe $library 'F:\Media'
@@ -456,6 +527,14 @@ function SelfTest {
         try {$null=Assert-MemberGroup $stage @($live) $member.MemberKey}
         catch {if($_.Exception.Message -ne 'Media group changed after staging'){throw};$blocked=$true}
         Assert $blocked 'SelfTest: accepted file ID from another ARR service'
+        $member | Add-Member -NotePropertyName Library -NotePropertyValue 'F:\Media\sample.mkv'
+        $file=@{id=2;movieId=1;seriesId=9;path='/data/sample.mkv'}
+        $owner=@{id=1;movieFileId=2;tmdbId=3;seriesId=9;episodeFileId=2;hasFile=$true}
+        $target=Get-MemberScanTarget $member $file $owner
+        Assert ($target.name -eq 'RescanMovie' -and $target.movieId -eq 1) 'SelfTest: wrong movie target'
+        $member.Category='sonarr'
+        $target=Get-MemberScanTarget $member $file $owner
+        Assert ($target.name -eq 'RescanSeries' -and $target.seriesId -eq 9) 'SelfTest: wrong series target'
         Write-Host 'SELFTEST PASS: atomic receipt update, commit, hardlink preservation, verified rollback, protected evidence and member identity.'
     } finally {Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue}
 }
