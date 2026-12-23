@@ -6,7 +6,9 @@ Copy streams without encoding. Check retained packet payloads, track metadata, a
 .PARAMETER Source
 Existing library MKV file. Required.
 .PARAMETER Directory
-Existing empty working directory on D or under HEVC staging. Required.
+Working directory on D or under HEVC staging. Must be empty when exporting.
+.PARAMETER VerifyOnly
+Check the existing Remux.mkv against the source without writing files. Off by default.
 .EXAMPLE
 .\Export-HEVCRemux.ps1 -Source $episode -Directory $work
 .NOTES
@@ -15,7 +17,7 @@ Component: HEVC
 Maintainer: HomeLab
 Execution: Manual offline export
 Trigger: Operator review of a remux candidate
-Parameters: Source and Directory are mandatory and have no defaults
+Parameters: Source and Directory are mandatory. VerifyOnly is off by default.
 Dependencies: PowerShell 7, ffprobe, ffmpeg and HEVCStreamPolicy.ps1
 Permissions: Read the library file and write a new file in the working directory
 Inputs: One local Matroska file
@@ -29,7 +31,8 @@ Recovery: Retain the original, inspect the failed export and retry in an empty d
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Source,
-    [Parameter(Mandatory)][string]$Directory
+    [Parameter(Mandatory)][string]$Directory,
+    [switch]$VerifyOnly
 )
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'HEVCStreamPolicy.ps1')
@@ -52,8 +55,8 @@ function Get-RemuxPayloads([string]$Path,$Streams) {
 $inputFile=Get-Item -LiteralPath $Source
 $work=Get-Item -LiteralPath $Directory -Force
 if($inputFile.PSIsContainer -or $inputFile.Extension -ne '.mkv' -or !$work.PSIsContainer -or
-   $work.FullName -notmatch '^(D:\\|F:\\Media\\HEVC\\Staging\\)' -or (Get-ChildItem -LiteralPath $work.FullName -Force)){
-    throw 'An MKV file and an empty directory on D or in HEVC staging are required'
+   $work.FullName -notmatch '^(D:\\|F:\\Media\\HEVC\\Staging\\)' -or (!$VerifyOnly -and (Get-ChildItem -LiteralPath $work.FullName -Force))){
+    throw 'Expected an MKV and a valid working directory, empty for export'
 }
 for($parent=$work;$parent;$parent=$parent.Parent){
     if($parent.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked staging directory'}
@@ -67,9 +70,15 @@ if($removed -le 0){throw 'No tracks to remove'}
 if(@($keep|Where-Object {$_.codec_type -eq 'video' -and !$_.disposition.attached_pic}).Count -ne 1){
     throw 'Expected one playable video track'
 }
-$maps=foreach($s in $keep){'-map';"0:$($s.index)"}
-& ffmpeg -nostdin -n -v error -xerror -copyts -threads 1 -i $inputFile.FullName @maps -map_chapters 0 -c copy -default_mode passthrough -avoid_negative_ts disabled $partial
-if($LASTEXITCODE){throw 'Remux failed'}
+if($VerifyOnly){
+    $partial=$final
+    $outputFile=Get-Item -LiteralPath $final -Force -ErrorAction Stop
+    if($outputFile.PSIsContainer -or ($outputFile.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Invalid remux output'}
+}else{
+    $maps=foreach($s in $keep){'-map';"0:$($s.index)"}
+    & ffmpeg -nostdin -n -v error -xerror -copyts -threads 1 -i $inputFile.FullName @maps -map_chapters 0 -c copy -default_mode passthrough -avoid_negative_ts disabled $partial
+    if($LASTEXITCODE){throw 'Remux failed'}
+}
 $after=Read-RemuxMetadata $partial
 if($after.streams.Count -ne $keep.Count){throw 'Stream count changed'}
 for($i=0;$i -lt $keep.Count;$i++){
@@ -96,5 +105,5 @@ $current=Get-Item -LiteralPath $inputFile.FullName
 if($inputFile.Length -ne $current.Length -or $inputFile.LastWriteTimeUtc -ne $current.LastWriteTimeUtc){
     throw 'Source changed during export'
 }
-[IO.File]::Move($partial,$final)
+if(!$VerifyOnly){[IO.File]::Move($partial,$final)}
 [pscustomobject]@{Source=$inputFile.FullName;Path=$final;Kept=$keep.Count;Removed=$removed;BeforeBytes=$inputFile.Length;AfterBytes=(Get-Item -LiteralPath $final).Length}

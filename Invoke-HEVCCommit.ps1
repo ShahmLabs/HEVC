@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Commit a validated episode replacement.
+Commit a validated episode or a staged torrent member.
 .DESCRIPTION
 Verify the original and encoded files before changing the library.
 .EXAMPLE
@@ -12,7 +12,8 @@ Maintainer: HomeLab
 Execution: Operator invocation
 Trigger: Operator invocation
 Parameters: [ValidateSet('Preview','Commit','SelfTest','Install')][string]$Mode='Preview', [int]$EpisodeFileId=0, [switch]$AllowCommit
-Dependencies: PowerShell 7, Sonarr
+    MemberKey defaults to unset. Use a hash/index instead of EpisodeFileId for a staged member.
+Dependencies: PowerShell 7, Sonarr, ffprobe. Member commits also require Get-MediaQueue.ps1 and Export-HEVCRemux.ps1.
 Permissions: HEVC operator with access to the configured media and worker paths
 Inputs: Verify the original and encoded files before changing the library.
 Outputs: Commit a validated episode replacement.
@@ -26,9 +27,11 @@ Recovery: Use the matching rollback record and original media.
 param(
     [ValidateSet('Preview','Commit','SelfTest','Install')][string]$Mode='Preview',
     [int]$EpisodeFileId=0,
+    [ValidatePattern('\A[0-9a-fA-F]{40}/(0|[1-9][0-9]*)\z')][string]$MemberKey,
     [switch]$AllowCommit
 )
 $ErrorActionPreference='Stop'
+if($MemberKey -and ($EpisodeFileId -ne 0 -or $Mode -notin 'Preview','Commit')){throw 'MemberKey requires Preview or Commit without EpisodeFileId'}
 $ProgressPreference='SilentlyContinue'
 $StageRoot='F:\Media\HEVC\Staging'
 $RollbackRoot='F:\Media\HEVC\Rollback\Automated-HEVC'
@@ -191,9 +194,14 @@ function WriteReceipt([string]$Path,[object]$Data) {
     } finally {if ([IO.File]::Exists($temp)) {[IO.File]::Delete($temp)}}
 }
 function ReplaceTransaction([string]$Library,[string]$Encoded,[string]$Backup,[string]$OriginalHash,[string]$EncodedHash,[string]$Torrent,[string]$Rejected,[string]$Incoming) {
+    foreach($destination in $Incoming,$Backup,$Rejected) {
+        Assert (!(Test-Path -LiteralPath $destination)) 'Replacement destination is already occupied'
+    }
     $replaced=$false
+    $copied=$false
     try {
-        Copy-Item -LiteralPath $Encoded -Destination $Incoming -ErrorAction Stop
+        [IO.File]::Copy($Encoded,$Incoming,$false)
+        $copied=$true
         Assert ((Hash $Incoming) -eq $EncodedHash) 'Incoming hash mismatch'
         Assert ((Hash $Library) -eq $OriginalHash) 'Source changed before commit'
         Assert ((Hash $Torrent) -eq $OriginalHash) 'Torrent changed before commit'
@@ -209,7 +217,9 @@ function ReplaceTransaction([string]$Library,[string]$Encoded,[string]$Backup,[s
         if (Test-Path -LiteralPath $Backup) {
             if ((Hash $Backup) -eq $OriginalHash -and (Test-Path -LiteralPath $Library)) {
                 try {
-                    if ((Hash $Library) -ne $OriginalHash) {
+                    $actual=Hash $Library
+                    Assert ($actual -in $OriginalHash,$EncodedHash) 'Library changed externally during replacement'
+                    if ($actual -ne $OriginalHash) {
                         [IO.File]::Replace($Backup,$Library,$Rejected,$true)
                     }
                     Assert ((Hash $Library) -eq $OriginalHash) 'Rollback could not restore original hash'
@@ -224,9 +234,136 @@ function ReplaceTransaction([string]$Library,[string]$Encoded,[string]$Backup,[s
         if ($replaced) {throw "CRITICAL: Commit may have changed library and rollback backup is unavailable. $problem"}
         throw "Commit aborted before replacement: $problem"
     } finally {
-        if(Test-Path -LiteralPath $Incoming) {Remove-Item -LiteralPath $Incoming -Force -ErrorAction SilentlyContinue}
+        if($copied -and (Test-Path -LiteralPath $Incoming)) {Remove-Item -LiteralPath $Incoming -Force -ErrorAction SilentlyContinue}
     }
 }
+function Read-MemberGroup([string]$TorrentHash) {
+    & (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -InspectStreams | ConvertFrom-Csv |
+        Where-Object Hash -eq $TorrentHash | Sort-Object { [int]$_.Index }
+}
+
+function Assert-MemberGroup($Manifest,$Current,[string]$Key) {
+    $fields='MemberKey','Hash','Index','Category','ArrOwnerId','ArrFileId','SeerrExternalId','Library','Download',
+        'Bytes','MemberAction','VideoCodec','ExcludedTracks','QBitState','TorrentDecision','LinkCount','OwnershipHold'
+    Assert ($Manifest.Status -ceq 'STAGED_ONLY' -and $Manifest.Member.MemberKey -eq $Key) 'Wrong member stage or state'
+    Assert ($Current.Count -gt 0 -and $Current.Count -eq $Manifest.Group.Count) 'Torrent membership changed'
+    Assert (!(Compare-Object $Manifest.Group $Current -Property $fields -CaseSensitive)) 'Media group changed after staging'
+    foreach ($item in $Current) {
+        Assert ($item.TorrentDecision -eq 'Inspect codecs' -and $item.QBitState -eq 'stoppedUP' -and
+            $item.LinkCount -eq '2' -and !$item.OwnershipHold -and $item.Category -in 'radarr','sonarr' -and
+            [long]$item.ArrFileId -gt 0 -and [long]$item.ArrOwnerId -gt 0 -and [long]$item.SeerrExternalId -gt 0) 'Group requires review'
+    }
+    $selected=@($Current | Where-Object MemberKey -eq $Key)
+    Assert ($selected.Count -eq 1 -and !(Compare-Object @($Manifest.Member) $selected -Property $fields -CaseSensitive)) 'Member identity changed'
+    return $selected[0]
+}
+
+function Test-MemberOutput($Manifest,$Row,[string]$Work) {
+    $source=$Row.Library
+    $before=Probe $source
+    $removed=$before.streams.Count-@(Get-HEVCStreams $before).Count
+    Assert ($removed -eq [int]$Row.ExcludedTracks) 'Source stream policy changed'
+    $action=if($removed){'Use remux'}else{'Keep original'}
+    if($Row.MemberAction -eq 'Encode candidate'){
+        $encoding=$Manifest.Encoding
+        if($encoding.Status -ceq 'VALIDATED_STAGED_ONLY'){
+            $action='Use encode'
+        }else{
+            Assert (Test-HEVCRejection $encoding) 'Original has no verified rejection'
+        }
+    }else{
+        Assert ($Row.MemberAction -in 'Remux candidate','Keep original') 'Unexpected member action'
+    }
+    Assert ($action -ceq $Manifest.Action) 'Stage action disagrees with stream or quality evidence'
+    $expected=switch($action){
+        'Use encode' {Join-Path $Work 'validated.hevc.mkv'}
+        'Use remux' {Join-Path $Work 'Filtered\Remux.mkv'}
+        'Keep original' {$source}
+    }
+    Assert ($expected -ieq $Manifest.Output) 'Unexpected member output path'
+    if($action -eq 'Keep original'){
+        Assert ($Manifest.SourceSHA256 -eq $Manifest.OutputSHA256) 'Original identity changed'
+        return
+    }
+    RP-Safe $expected $Work
+    Assert (@(Hardlinks $expected).Count -eq 1) 'Staged output is shared'
+    $bytes=(Get-Item -LiteralPath $expected).Length
+    Assert ($bytes -gt 0 -and (Hash $expected) -eq $Manifest.OutputSHA256) 'Staged output changed'
+    if($action -eq 'Use encode'){
+        Assert ($encoding.OriginalSHA256 -eq $Manifest.SourceSHA256 -and $encoding.EncodedSHA256 -eq $Manifest.OutputSHA256 -and
+            $encoding.EncodedBytes -eq $bytes -and $encoding.EncodedFile -ieq $expected) 'Encoding proof mismatch'
+        Assert ($encoding.MatchedFrames -gt 0 -and $encoding.ValidationMethod -ceq 'frame-index-aligned-full-video' -and
+            [double]::IsFinite([double]$encoding.VMAF) -and [double]$encoding.VMAF -ge 95 -and [double]$encoding.VMAF -le 100 -and
+            [decimal]$bytes -le 0.90d * [decimal]$Row.Bytes) 'Member quality gate failed'
+        StreamsMatch $before (Probe $expected)
+    }else{
+        $check=& (Join-Path $PSScriptRoot 'Export-HEVCRemux.ps1') -Source $source -Directory (Split-Path -Parent $expected) -VerifyOnly
+        Assert ($check.Removed -eq $removed -and $check.Path -ieq $expected) 'Remux evidence mismatch'
+    }
+    Assert (@(Get-HEVCMissingTracks $before (Probe $expected)).Count -eq 0) 'Protected tracks missing'
+}
+
+function Invoke-MemberCommit([string]$Key) {
+    $torrentHash,$index=$Key.ToLowerInvariant().Split('/')
+    $relative="Members\$torrentHash\$index"
+    $work=Join-Path $StageRoot $relative
+    $manifestPath=Join-Path $work 'Member.json'
+    RP-Safe $manifestPath $StageRoot
+    $stageHash=Hash $manifestPath
+    $m=RP-Json $manifestPath
+    $row=Assert-MemberGroup $m @(Read-MemberGroup $torrentHash) $Key
+    $library=$row.Library
+    $torrent=$row.Download
+    $base=Split-Path -Parent $StageRoot
+    $rollback=Join-Path $base 'Rollback'
+    $dir=Join-Path $rollback $relative
+    Assert (!(Test-Path -LiteralPath $dir)) 'Existing member transaction requires reconciliation'
+    RP-Safe $library 'F:\Media'
+    RP-Safe $torrent 'F:\Media'
+    $links=@(Hardlinks $library)
+    Assert ($library -ine $torrent -and $links.Count -eq 2 -and $links -contains $library -and $links -contains $torrent) 'Original link pair changed'
+    Assert ((Hash $library) -eq $m.SourceSHA256 -and (Get-Item -LiteralPath $library).Length -eq [long]$row.Bytes) 'Original changed'
+    Test-MemberOutput $m $row $work
+    $replace=$m.Action -ne 'Keep original'
+    if($replace){
+        $size=(Get-Item -LiteralPath $m.Output).Length
+        Assert (((RP-Bytes)+[long]$row.Bytes+$size+1MB) -le 15GB) 'Insufficient rollback reserve'
+        Assert ((Get-PSDrive F).Free -gt ($size+1GB)) 'Insufficient replacement space'
+    }
+    if($Mode -eq 'Preview'){Write-Host "Member preflight passed: $Key ($($m.Action))";return}
+    Assert ($Mode -eq 'Commit' -and $AllowCommit.IsPresent) 'Member replacement requires Commit and AllowCommit'
+    $null=Assert-MemberGroup $m @(Read-MemberGroup $torrentHash) $Key
+    Assert ((Hash $manifestPath) -eq $stageHash) 'Member receipt changed'
+    Assert (!(Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) 'Maintenance requested'
+    foreach($part in 'Rollback','Rollback\Members',"Rollback\Members\$torrentHash"){
+        $folder=Join-Path $base $part
+        if(Test-Path -LiteralPath $folder){RP-Safe $folder $base}
+    }
+    $null=New-Item -ItemType Directory -Path $dir -ErrorAction Stop
+    $path=Join-Path $dir 'Commit.json'
+    $backup=if($replace){Join-Path $dir 'Original.mkv'}
+    $rejected=Join-Path $dir 'Rejected.mkv'
+    $incoming=Join-Path (Split-Path -Parent $library) ('.hevc-incoming-'+[guid]::NewGuid().ToString('N')+'.mkv')
+    $receipt=[ordered]@{Status='PREPARED';Member=$row;StageSHA256=$stageHash;Action=$m.Action;Backup=$backup;
+        OriginalHash=$m.SourceSHA256;OutputHash=$m.OutputSHA256;TimeUtc=[datetime]::UtcNow.ToString('o')}
+    WriteReceipt $path $receipt
+    try {
+        if($replace){
+            $null=ReplaceTransaction $library $m.Output $backup $m.SourceSHA256 $m.OutputSHA256 $torrent $rejected $incoming
+        }else{
+            Assert ((Hash $library) -eq $m.SourceSHA256 -and (Hash $torrent) -eq $m.SourceSHA256) 'Original changed before retention'
+        }
+        $receipt.Status='AWAITING_LIBRARY_VERIFICATION'
+        WriteReceipt $path $receipt
+    }catch{
+        $receipt.Status='REVIEW_REQUIRED'
+        $receipt.Error=$_.Exception.Message
+        WriteReceipt $path $receipt
+        throw
+    }
+    Write-Host "Member pending library verification. Torrent retained: $path"
+}
+
 function SelfTest {
     $dir=Join-Path $env:TEMP ("hevc-step3-selftest-"+[guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
@@ -245,7 +382,21 @@ function SelfTest {
         Assert ((Hash $lib) -eq $encHash -and (Hash $torrent) -eq $origHash -and (Hash $backup) -eq $origHash) 'SelfTest: commit/hardlink/backup failed'
         [IO.File]::Replace($backup,$lib,$reject,$true)
         Assert ((Hash $lib) -eq $origHash -and (Hash $torrent) -eq $origHash) 'SelfTest: manual rollback failed'
-        Write-Host 'SELFTEST PASS: atomic receipt update, commit, hardlink preservation, verified rollback.'
+        $blocked=$false
+        try {[void](ReplaceTransaction $lib $encoded $backup $origHash $encHash $torrent $reject $incoming)}
+        catch {if($_.Exception.Message -ne 'Replacement destination is already occupied'){throw};$blocked=$true}
+        Assert ($blocked -and (Hash $reject) -eq $encHash -and (Hash $lib) -eq $origHash) 'SelfTest: rollback evidence was overwritten'
+        $member=[pscustomobject]@{MemberKey=('a'*40+'/0');Category='radarr';ArrOwnerId='1';ArrFileId='2';SeerrExternalId='3'
+            TorrentDecision='Inspect codecs';QBitState='stoppedUP';LinkCount='2';OwnershipHold=''}
+        $stage=[pscustomobject]@{Status='STAGED_ONLY';Group=@($member);Member=$member}
+        $live=$member.psobject.Copy()
+        $null=Assert-MemberGroup $stage @($live) $member.MemberKey
+        $live.Category='sonarr'
+        $blocked=$false
+        try {$null=Assert-MemberGroup $stage @($live) $member.MemberKey}
+        catch {if($_.Exception.Message -ne 'Media group changed after staging'){throw};$blocked=$true}
+        Assert $blocked 'SelfTest: accepted file ID from another ARR service'
+        Write-Host 'SELFTEST PASS: atomic receipt update, commit, hardlink preservation, verified rollback, protected evidence and member identity.'
     } finally {Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue}
 }
 try {
@@ -267,6 +418,7 @@ try {
     foreach($cmd in @('ffprobe','fsutil')) {Assert ($null -ne (Get-Command $cmd -ErrorAction SilentlyContinue)) "Missing $cmd"}
     Assert ($mutex.WaitOne(0)) 'HEVC worker or commit already active'
     $held=$true
+    if($MemberKey){Invoke-MemberCommit $MemberKey;return}
     $ctx=Preflight $EpisodeFileId
     RP-CheckExpiry $ctx.Manifest
     Write-Host "PASS: Sonarr episode-file $EpisodeFileId, VMAF $($ctx.Manifest.VMAF), savings $($ctx.Savings)%, original SHA256, staged SHA256, torrent hardlinks, full stream checks, journal."
