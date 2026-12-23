@@ -19,7 +19,7 @@ Inputs: Verify the original and encoded files before changing the library.
 Outputs: Commit a validated episode replacement.
 Logging: Calling process output and errors
 ExitCodes: 0 on success, nonzero on failure. A maintenance deferral may return without processing.
-SideEffects: Commit may replace media and record rollback data. Authorized member commits and verification can request an ARR rescan for the changed title.
+SideEffects: Commit may replace media and record rollback data. Authorized member commits and verification can request an ARR rescan. Authorized verification clears proven staging copies and retains evidence under rollback.
 Recovery: Use the matching rollback record and original media.
 #>
 #requires -Version 7.0
@@ -430,14 +430,54 @@ function Request-MemberScan($Receipt,[string]$Path,[string]$ReceiptHash) {
     Write-Host "Requested $($target.name), command $($response.id). Library verification remains pending."
 }
 
+function Complete-MemberStage($Receipt,$Stage,[string]$StagePath,[string]$ReceiptPath) {
+    $work=Split-Path -Parent $StagePath
+    $destination=Join-Path (Split-Path -Parent $ReceiptPath) 'Stage'
+    if($work -ieq $destination){return}
+    Assert ($Receipt.Status -eq 'LIBRARY_VERIFIED' -and $Receipt.LibraryVerifiedUtc -and
+        $Receipt.StageSHA256 -eq (Hash $StagePath)) 'Unverified member stage'
+    Assert (!(Test-Path -LiteralPath $destination)) 'Member archive already exists'
+    Assert (!(Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) 'Maintenance requested'
+    $outputs=@{}
+    if($Receipt.Action -eq 'Use remux'){$outputs['Filtered\Remux.mkv']=$Receipt.OutputHash}
+    if($Receipt.Action -eq 'Use encode'){$outputs['validated.hevc.mkv']=$Receipt.OutputHash}
+    if($Stage.PSObject.Properties['Encoding'] -and $Stage.Encoding.Status -eq 'FAILED_REVIEW_REQUIRED'){
+        Assert (Test-HEVCRejection $Stage.Encoding) 'Unexpected failed encode'
+        $outputs['validated.hevc.mkv']=$Stage.Encoding.RejectedSHA256
+    }
+    $remove=@()
+    foreach($file in Get-ChildItem -LiteralPath $work -Force -Recurse -ErrorAction Stop){
+        RP-Safe $file.FullName $work
+        $name=[IO.Path]::GetRelativePath($work,$file.FullName)
+        if($file.PSIsContainer){Assert ($name -eq 'Filtered') 'Unknown stage directory';continue}
+        if($name -in 'Member.json','Encode.log','Audio-Decode.log','VMAF.log','vmaf.json'){continue}
+        Assert ($outputs.ContainsKey($name) -and $outputs[$name] -match '^[a-f0-9]{64}$' -and
+            @(Hardlinks $file.FullName).Count -eq 1 -and (Hash $file.FullName) -eq $outputs[$name]) 'Unknown or changed stage output'
+        $remove+=$file.FullName
+    }
+    $saved=RP-Json $ReceiptPath
+    Assert ($saved.Status -eq 'LIBRARY_VERIFIED' -and $saved.StageSHA256 -eq $Receipt.StageSHA256 -and
+        $saved.OutputHash -eq $Receipt.OutputHash -and (Hash $StagePath) -eq $Receipt.StageSHA256) 'Stage verification changed'
+    Assert (!(Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) 'Maintenance requested'
+    foreach($file in $remove){[IO.File]::Delete($file)}
+    [IO.Directory]::Move($work,$destination)
+    $parent=Split-Path -Parent $work
+    if(!(Get-ChildItem -LiteralPath $parent -Force)){[IO.Directory]::Delete($parent,$false)}
+}
+
 function Confirm-MemberLibrary([string]$Key) {
     $torrentHash,$index=$Key.ToLowerInvariant().Split('/')
     $relative="Members\$torrentHash\$index"
     $stagePath=Join-Path $StageRoot "$relative\Member.json"
     $rollback=Join-Path (Split-Path -Parent $StageRoot) 'Rollback'
     $path=Join-Path $rollback "$relative\Commit.json"
-    RP-Safe $stagePath $StageRoot
     RP-Safe $path $rollback
+    if(Test-Path -LiteralPath $stagePath){
+        RP-Safe $stagePath $StageRoot
+    }else{
+        $stagePath=Join-Path $rollback "$relative\Stage\Member.json"
+        RP-Safe $stagePath $rollback
+    }
     $receiptHash=Hash $path
     $receipt=RP-Json $path
     $stage=RP-Json $stagePath
@@ -489,9 +529,16 @@ function Confirm-MemberLibrary([string]$Key) {
         Assert (!(Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) 'Maintenance requested'
         Assert ((Hash $path) -eq $receiptHash -and (Hash $stagePath) -eq $receipt.StageSHA256) 'Transaction changed during verification'
         $receipt.Status='LIBRARY_VERIFIED'
-        $receipt | Add-Member -NotePropertyMembers @{LibraryVerifiedUtc=[datetime]::UtcNow.ToString('o');JellyfinId=$row.JellyfinId;LibraryCheck=$row.LibraryCheck}
+        $source=Get-Item -LiteralPath $torrent
+        $output=Get-Item -LiteralPath $library
+        $receipt | Add-Member -NotePropertyMembers @{
+            LibraryVerifiedUtc=[datetime]::UtcNow.ToString('o');JellyfinId=$row.JellyfinId;LibraryCheck=$row.LibraryCheck
+            SourceBytes=$source.Length;SourceTicks=$source.LastWriteTimeUtc.Ticks
+            OutputBytes=$output.Length;OutputTicks=$output.LastWriteTimeUtc.Ticks
+        }
         WriteReceipt $path $receipt
     }
+    if($AllowCommit.IsPresent){Complete-MemberStage $receipt $stage $stagePath $path}
     Write-Host "Library checks passed for $Key. Receipt state: $($receipt.Status). Torrent retained."
 }
 

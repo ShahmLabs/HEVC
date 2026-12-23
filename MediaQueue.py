@@ -299,6 +299,77 @@ def storage(member, ownership, by_size):
     return links, size, "", ""
 
 
+def member_identity(row):
+    return tuple(str(row[k]) for k in ("MemberKey", "Category", "ArrOwnerId", "ArrFileId",
+                                       "SeerrExternalId", "Download", "Library", "Bytes"))
+
+
+def member_progress(torrent, members, checks):
+    """Use verified receipts to skip prior members. Never authorize removal from metadata."""
+    digest_id = torrent["hash"].lower()
+    base = ROOT / "HEVC/Rollback/Members" / digest_id
+    if not base.exists():
+        return {}
+    result = {}
+    identities = {}
+    for member, (key, owner, file_id, external, _) in zip(torrent["files"], members, strict=True):
+        identities[key] = tuple(map(str, (key, torrent["category"], owner, file_id, external,
+                                          member["path"], member["target"], member["size"])))
+    for member in torrent["files"]:
+        key = f"{digest_id}/{member['index']}"
+        directory = base / str(member["index"])
+        if not directory.exists():
+            continue
+        result[key] = "Review"
+        try:
+            receipt_path = directory / "Commit.json"
+            stage_path = directory / "Stage/Member.json"
+            if (receipt_path.resolve(strict=True) != receipt_path or stage_path.resolve(strict=True) != stage_path
+                    or receipt_path.stat().st_nlink != 1 or stage_path.stat().st_nlink != 1):
+                continue
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8-sig"))
+            if (receipt["Status"] != "LIBRARY_VERIFIED"
+                    or receipt["StageSHA256"].lower() != digest(stage_path)):
+                continue
+            stage = json.loads(stage_path.read_text(encoding="utf-8-sig"))
+            final = Path(member["target"])
+            check, jellyfin_id, _ = checks[final]
+            if (stage["Status"] != "STAGED_ONLY" or not check.startswith("Matched")
+                    or receipt["JellyfinId"] != jellyfin_id or not receipt["LibraryVerifiedUtc"]
+                    or member_identity(receipt["Member"]) != identities[key]
+                    or member_identity(stage["Member"]) != identities[key]
+                    or len(stage["Group"]) != len(identities)
+                    or {row["MemberKey"]: member_identity(row) for row in stage["Group"]} != identities
+                    or receipt["Action"] != stage["Action"]
+                    or receipt["OutputHash"] != stage["OutputSHA256"]
+                    or receipt["OriginalHash"] != stage["SourceSHA256"]):
+                continue
+            source = member["path"]
+            if source.stat().st_nlink != 2:
+                continue
+            if receipt["Action"] == "Keep original":
+                if (member["evidence"] != "Current hard link" or receipt["Backup"]
+                        or receipt["OriginalHash"] != receipt["OutputHash"]):
+                    continue
+            else:
+                backup = directory / "Original.mkv"
+                if (receipt["Action"] not in ("Use encode", "Use remux")
+                        or member["evidence"] != "Distinct copy" or final.stat().st_nlink != 1
+                        or Path(receipt["Backup"]) != backup or backup.resolve(strict=True) != backup
+                        or not backup.samefile(source)):
+                    continue
+            for file, field in ((source, "Source"), (final, "Output")):
+                stat = file.stat()
+                if (stat.st_size != receipt[field + "Bytes"]
+                        or stat.st_mtime_ns // 100 + 621355968000000000 != receipt[field + "Ticks"]):
+                    break
+            else:
+                result[key] = "Verified"
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return result
+
+
 def main():
     data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
     torrents = data["torrents"]
@@ -341,7 +412,7 @@ def main():
     out.writerow(["Hash", "Category", "Index", "Bytes", "Download", "Library", "Evidence", "TorrentDecision",
                   "QBitState", "LinkCount", "SingleLinkBytes", "IdenticalLibrary", "DuplicateSHA256",
                   "MemberKey", "ArrOwnerId", "ArrFileId", "SeerrExternalId", "OwnershipHold",
-                  "SharingComplete", "LibraryCheck", "JellyfinId", "JellyfinCodec"])
+                  "SharingComplete", "LibraryCheck", "JellyfinId", "JellyfinCodec", "MemberProgress"])
     for t in torrents:
         age = time.time() - t["added_on"]
         ready = (t["state"] == "stoppedUP" and not t["auto_tmm"] and not t["force_start"]
@@ -364,7 +435,10 @@ def main():
             key = f"{t['hash'].lower()}/{m['index']}"
             rows.append([key, *ids, hold])
             ready &= m["priority"] > 0 and m["progress"] == 1
+        progress = member_progress(t, rows, checks) if data.get("checkLibrary") else {}
         kinds = {m["evidence"] for m in t["files"]}
+        remaining = [m["evidence"] for m, row in zip(t["files"], rows, strict=True)
+                     if progress.get(row[0]) != "Verified"]
         if kinds == {"Archived"}:
             decision = "Archived"
         elif not ready:
@@ -375,7 +449,11 @@ def main():
                 m["target"] and not checks.get(Path(m["target"]), ("",))[0].startswith("Matched")
                 for m in t["files"]):
             decision = "Hold for library review"
-        elif kinds == {"Current hard link"}:
+        elif "Review" in progress.values():
+            decision = "Hold for member review"
+        elif not remaining:
+            decision = "Verified group"
+        elif set(remaining) == {"Current hard link"}:
             decision = "Inspect codecs"
         elif kinds == {"Upgrade recorded"}:
             decision = "Verify replacement media"
@@ -385,7 +463,7 @@ def main():
             out.writerow([t["hash"], t["category"], m["index"], m["size"], str(m["path"]),
                           m["target"], m["evidence"], decision, t["state"],
                           *storage(m, ownership, by_size), *identity, int(ready),
-                          *checks.get(Path(m["target"]), ("", "", ""))])
+                          *checks.get(Path(m["target"]), ("", "", "")), progress.get(identity[0], "")])
 
 
 if __name__ == "__main__":

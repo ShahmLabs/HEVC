@@ -79,7 +79,11 @@ $inventory=@($rows|ConvertFrom-Csv)
 foreach($item in $inventory){
     $codec='';$remove='';$action='Hold';$missing=@()
     $heldUpgrade=$item.TorrentDecision -eq 'Hold for ownership review' -and $item.Evidence -eq 'Upgrade recorded'
-    if($heldUpgrade -or $item.TorrentDecision -in 'Inspect codecs','Verify replacement media'){
+    if($item.MemberProgress -eq 'Verified'){
+        $action='Verified'
+        $codec=$item.JellyfinCodec
+    }
+    elseif($heldUpgrade -or $item.TorrentDecision -in 'Inspect codecs','Verify replacement media'){
         $probe=Get-HEVCMediaProbe $item.Library
         $video=@($probe.streams | Where-Object { $_.codec_type -eq 'video' -and $_.disposition.attached_pic -eq 0 })
         $codec=$video.codec_name -join ','

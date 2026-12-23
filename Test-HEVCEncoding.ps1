@@ -246,7 +246,8 @@ function Get-Candidates {
         $considered++
         $hash = [string]$t.hash
         if ($hash -notmatch '^[0-9a-fA-F]{40}$') { continue }
-        if (Test-Path -LiteralPath (Join-Path $StageRoot "Members\$hash")) {continue}
+        if ((Test-Path -LiteralPath (Join-Path $StageRoot "Members\$hash")) -or
+            (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $StageRoot) "Rollback\Members\$hash"))) {continue}
         $files = @(Flatten-Records (Qbit-Get "torrents/files?hash=$hash"))
         if ($files.Count -ne 1 -or [double]$files[0].progress -lt 0.999999 -or [int]$files[0].priority -le 0) { continue }
         if ([IO.Path]::GetExtension([string]$files[0].name) -ne '.mkv') { continue }
@@ -500,6 +501,7 @@ function Select-NextMember($Inventory,[long]$FreeBytes,[long]$RollbackBytes,$His
     $choices = foreach ($group in $Inventory | Group-Object Hash) {
         $blocked = $false
         foreach ($item in $group.Group) {
+            if ($item.MemberAction -eq 'Verified') {continue}
             if ($item.TorrentDecision -ne 'Inspect codecs' -or !$priority.ContainsKey($item.MemberAction) -or
                 $item.QBitState -ne 'stoppedUP' -or $item.OwnershipHold -or $item.LinkCount -ne '2') {
                 $blocked = $true
@@ -513,6 +515,7 @@ function Select-NextMember($Inventory,[long]$FreeBytes,[long]$RollbackBytes,$His
         }
         if ($blocked) {continue}
         foreach ($item in $group.Group) {
+            if ($item.MemberAction -eq 'Verified') {continue}
             $bytes = [long]$item.Bytes
             if ($bytes -le 0 -or $FreeBytes -le (2 * $bytes + 2GB)) {continue}
             if ($item.MemberAction -ne 'Keep original' -and ($RollbackBytes + 2 * $bytes + 1MB) -gt 15GB) {continue}
@@ -530,7 +533,7 @@ function Get-MemberGroup([string]$Key,$Inventory) {
     Require (@($rows | Where-Object MemberKey -eq $Key).Count -eq 1) 'Member missing or ambiguous'
     foreach ($row in $rows) {
         Require ($row.TorrentDecision -eq 'Inspect codecs' -and $row.QBitState -eq 'stoppedUP' -and
-            $row.MemberAction -in 'Encode candidate','Remux candidate','Keep original' -and
+            $row.MemberAction -in 'Encode candidate','Remux candidate','Keep original','Verified' -and
             $row.Category -in 'sonarr','radarr' -and [long]$row.ArrFileId -gt 0 -and [long]$row.ArrOwnerId -gt 0 -and
             [long]$row.SeerrExternalId -gt 0 -and $row.LinkCount -eq '2' -and !$row.OwnershipHold) 'Torrent group is on hold'
     }
@@ -548,6 +551,7 @@ function Invoke-MemberStage([string]$Key,[switch]$PreviewOnly,[switch]$SelectNex
     }
     $group = @(Get-MemberGroup $Key $inventory)
     $row = $group | Where-Object MemberKey -eq $Key
+    Require ($row.MemberAction -ne 'Verified') 'Member already verified'
     $work = Join-Path $StageRoot "Members\$($row.Hash)\$($row.Index)"
     if ($PreviewOnly) {
         $row | Select-Object MemberKey,Category,ArrFileId,MemberAction,Library,
@@ -587,6 +591,7 @@ function Invoke-MemberStage([string]$Key,[switch]$PreviewOnly,[switch]$SelectNex
                 $result.Error = $_.Exception.Message
                 $evidence = $result | ConvertTo-Json | ConvertFrom-Json
                 if (!(Test-HEVCRejection $evidence)) {throw}
+                $result.RejectedSHA256 = (Get-FileHash -LiteralPath $result.EncodedFile -Algorithm SHA256).Hash
                 $remux = [int]$row.ExcludedTracks -gt 0
             }
         }
