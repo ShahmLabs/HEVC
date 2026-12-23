@@ -52,8 +52,8 @@ $NewTask='CoordinateEncoding'
 $Installed=Join-Path $Root 'Invoke-HEVCUnattended.ps1'
 $Launcher=Join-Path $Root 'LaunchHEVCUnattended.vbs'
 $Logs=Join-Path 'D:\Services\HEVC' 'Logs\Unattended'
-$ExpectedWorker='AD9CC27AE8842E64418AB32BF00C2FB1944AB881517195C13508F00045E2C1B4'
-$ExpectedCommit='50B0914939B4D5A66D20F64633228AE2E3D2B7DDE11EEB6CA6ED87EB3C02A830'
+$ExpectedWorker='1DC8ABD4D364FAB5A2F447FA26A746DC15DD6450F82B56BF8E30ED3861BE3DB2'
+$ExpectedCommit='925BA3CEF0D85E85664B4B0F012DD6909B0253C49C3B3E3E04A700C5C7CB975E'
 $SonarrBase='http://127.0.0.1:8989/api/v3'
 $SonarrConfig='D:\Docker\Volumes\sonarr\config.xml'
 $script:LogFile=$null
@@ -99,10 +99,13 @@ function Read-History {
     }
     return ,$latest
 }
+function Assert-WorkerBuild([string]$WorkerPath,[string]$CommitPath) {
+    Assert ((SHA $WorkerPath) -eq $ExpectedWorker) 'Worker SHA256 differs from approved build, refuse to run'
+    Assert ((SHA $CommitPath) -eq $ExpectedCommit) 'Commit engine SHA256 differs from approved build, refuse to run'
+}
 function Assert-Preflight {
     Assert ((Get-ScheduledTask -TaskPath '\HomeLab\Media\HEVC\' -TaskName $OldTask -ErrorAction Stop).State -eq 'Disabled') 'Original staging worker task must remain disabled'
-    Assert ((SHA $Worker) -eq $ExpectedWorker) 'Worker SHA256 differs from approved build, refuse to run'
-    Assert ((SHA $Commit) -eq $ExpectedCommit) 'Commit engine SHA256 differs from approved V2, refuse to run'
+    Assert-WorkerBuild $Worker $Commit
     Assert (Test-Path -LiteralPath $Journal -PathType Leaf) 'History journal missing'
     Assert (Test-Path -LiteralPath $SonarrConfig -PathType Leaf) 'Sonarr config missing'
     foreach($name in @('pwsh','ffmpeg','ffprobe','fsutil')) {Assert ($null -ne (Get-Command $name -ErrorAction SilentlyContinue)) "Executable missing: $name"}
@@ -828,6 +831,7 @@ function Run-WorkerOnce {
     return $true
 }
 function Self-Test {
+    Assert-WorkerBuild (Join-Path $PSScriptRoot 'Test-HEVCEncoding.ps1') (Join-Path $PSScriptRoot 'Invoke-HEVCCommit.ps1')
     $temp=Join-Path ([IO.Path]::GetTempPath()) ('hevc-unattended-selftest-'+[guid]::NewGuid().ToString('N'))
     New-Item -Path $temp -ItemType Directory | Out-Null
     try {
@@ -841,7 +845,7 @@ function Self-Test {
         [IO.File]::AppendAllText($file,((ConvertTo-Json $record -Compress)+"`n"),[Text.UTF8Encoding]::new($false))
         $lines=@(Get-Content -LiteralPath $file | ForEach-Object {$_ | ConvertFrom-Json})
         Assert ($lines.Count -eq 2 -and [string]$lines[-1].Status -eq 'COMMITTED') 'Journal transition self-test failed'
-        Log 'SELFTEST PASS: journal event transition and parser'
+        Log 'SELFTEST PASS: worker and commit hashes, journal event transition and parser'
     } finally {Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue}
 }
 function Install-BackgroundTask {
