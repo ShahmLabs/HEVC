@@ -543,7 +543,9 @@ function Verify-Completed([object]$Manifest,[object]$Receipt) {
     $observedHash=$null
     if (Test-Path -LiteralPath ([string]$Receipt.Library) -PathType Leaf) {$observedHash=SHA ([string]$Receipt.Library)}
     $historical=$null
-    if ($observedHash -ine [string]$Receipt.EncodedHash) {$historical=Get-V50HistoricalDisposition $Manifest $Receipt}
+    $remux=RP-Remux $Receipt
+    $expected=if($remux){$remux.OutputSHA256}else{$Receipt.EncodedHash}
+    if ($observedHash -ine $expected -and !$remux) {$historical=Get-V50HistoricalDisposition $Manifest $Receipt}
     if ($null -ne $historical) {
         # Do not treat the replacement as the old encoded file. Verify old protections independently.
         if (Test-Path -LiteralPath ([string]$Receipt.Encoded) -PathType Leaf) {
@@ -554,7 +556,7 @@ function Verify-Completed([object]$Manifest,[object]$Receipt) {
         Log ('V50.1 HISTORICAL PROOF: '+(ConvertTo-Json -InputObject $historical -Compress -Depth 5))
         return $historical
     }
-    Assert ($observedHash -eq ([string]$Receipt.EncodedHash).ToUpperInvariant()) 'Committed HEVC library missing or hash mismatch'
+    Assert ($observedHash -eq $expected) 'Committed HEVC library missing or hash mismatch'
     if (Test-Path -LiteralPath ([string]$Receipt.Encoded) -PathType Leaf) {
         Assert ((SHA ([string]$Receipt.Encoded)) -eq ([string]$Receipt.EncodedHash).ToUpperInvariant()) 'Staged HEVC hash mismatch'
     } else {

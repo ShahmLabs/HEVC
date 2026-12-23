@@ -578,19 +578,29 @@ function CheckCandidate([object]$M,[object[]]$Torrents,[object[]]$SonarrFiles,[h
         foreach($p in @([string]$r.Library,[string]$r.Torrent)){Require (-not ((Get-Item -LiteralPath $p).Attributes -band [IO.FileAttributes]::ReparsePoint)) "ID $id reparse point prohibited: $p"}
         $stageExists=Test-Path -LiteralPath $stagePath -PathType Leaf
         if($stageExists){Require (-not ((Get-Item -LiteralPath $stagePath).Attributes -band [IO.FileAttributes]::ReparsePoint)) "ID $id reparse point prohibited: $stagePath"}
+        $remux=RP-Remux $r
+        if($remux){
+            Require (!$stageExists -and !$StageRetirementStates.ContainsKey([string]$id) -and
+                $remux.TorrentHash -ieq $torrentHash -and $remux.ManifestSHA256 -ceq $manifestHash -and
+                $remux.ReceiptSHA256 -ceq $receipt.Hash) "ID $id remux provenance changed"
+            AssertHistoricalStageAbsenceLogEvidence $remux
+        }
         # V10: reject unsupported absent-stage records before expensive media hashing.
-        if (-not $stageExists -and -not $StageRetirementStates.ContainsKey([string]$id)) {
+        if (!$remux -and -not $stageExists -and -not $StageRetirementStates.ContainsKey([string]$id)) {
             $earlyProof=@($LegacyStageAbsenceEvidence | Where-Object {[int]$_.EpisodeFileId -eq $id})
             Require ($earlyProof.Count -eq 1) "ID $id has no unique allowlisted legacy stage-absence evidence"
         }
         $libraryHash=Hash ([string]$r.Library)
         $backupHash=RP-VerifiedHash $r
         $torrentFileHash=Hash ([string]$r.Torrent)
-        Require ($libraryHash -eq ([string]$r.EncodedHash).ToUpperInvariant()) "ID $id library SHA mismatch"
+        $expected=if($remux){$remux.OutputSHA256}else{$r.EncodedHash}
+        Require ($libraryHash -eq $expected) "ID $id library SHA mismatch"
         Require ($backupHash -eq ([string]$r.OriginalHash).ToUpperInvariant()) "ID $id rollback SHA mismatch"
         Require ($torrentFileHash -eq ([string]$r.OriginalHash).ToUpperInvariant()) "ID $id torrent SHA mismatch"
         $stageAbsenceEvidence='PRESENT_HASH_VERIFIED'
-        if($stageExists){
+        if($remux){
+            $stageAbsenceEvidence=$remux.AbsenceEvidence
+        }elseif($stageExists){
             Require ((Hash $stagePath) -eq ([string]$r.EncodedHash).ToUpperInvariant()) "ID $id staged SHA mismatch"
         }
         else {

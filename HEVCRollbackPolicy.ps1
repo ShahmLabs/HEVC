@@ -75,6 +75,48 @@ function RP-ProofPath($Receipt){
     $key=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(([string]$Receipt.Backup).ToLowerInvariant())))
     Join-Path 'D:\Services\HEVC\State\RollbackRetirement' ($key+'.json')
 }
+# The original receipt and validation manifest remain immutable after a reviewed language-only remux.
+function RP-Remux($Receipt){
+    $id=[int]$Receipt.EpisodeFileId
+    $pins=@{
+        113='445BFA0FF0BDF1480ACE1E2B9E6879F7CF0EFB70DCF17D933C0519600808530C'
+        118='622F95A44A2EB3B94D5FF0D41E2404E616E6B308C34393424B8E45E2E9316CF1'
+        119='32746D71043E0A5FD88D8EFA235B457F5808A991AF05962C726AD750C47D681C'
+        123='943FEAECCB422B6E601C7F28271FFD19E36433406C3212A0DB6B8BD61F320C7F'
+        125='0793675BA5490FA6661EFCD87B47BB0ED5A224E30A5824848A125BF635662924'
+    }
+    if(!$pins.ContainsKey($id)){return}
+    $root='F:\Media\HEVC'
+    $dir=Join-Path $root "Rollback\Automated-HEVC\$id"
+    $path=Join-Path $dir 'Remux.json'
+    if(!(Test-Path -LiteralPath $path)){return}
+    RP-Safe $path $root
+    $bytes=[IO.File]::ReadAllBytes($path)
+    RP-Require ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) -ceq $pins[$id]) 'Unreviewed remux record'
+    $proof=[Text.Encoding]::UTF8.GetString($bytes) | Convert-HEVCRecordPath | ConvertFrom-Json
+    $manifest=Join-Path $root "Staging\$id\Result.json"
+    $commits=@(Get-ChildItem -LiteralPath $dir -Filter 'commit-*.json' -File -Force -ErrorAction Stop)
+    RP-Require ($commits.Count -eq 1) 'Expected one remux source receipt'
+    RP-Safe $manifest $root
+    RP-Safe $commits[0].FullName $root
+    RP-Require ($proof.EpisodeFileId -eq $id -and $proof.SourceSHA256 -ceq $Receipt.EncodedHash -and
+        $proof.HistoryKey -ceq $Receipt.HistoryKey -and $Receipt.Status -ceq 'COMMITTED' -and
+        (RP-Hash $manifest) -ceq $proof.ManifestSHA256 -and
+        (RP-Hash $commits[0].FullName) -ceq $proof.ReceiptSHA256) 'Remux source evidence changed'
+    return $proof
+}
+
+function RP-RemuxDue($Receipt,$Proof,[datetimeoffset]$Now){
+    $last=$null
+    foreach($line in [IO.File]::ReadLines('D:\Services\HEVC\State\TorrentCleanupTransactions.jsonl')){
+        $event=$line | Convert-HEVCRecordPath | ConvertFrom-Json -ErrorAction Stop
+        if($event.Hash -ieq $Proof.TorrentHash){$last=$event}
+    }
+    RP-Require ($null -ne $last -and $last.State -ceq 'CONFIRMED' -and $last.EpisodeFileId -eq $Proof.EpisodeFileId -and
+        $last.Path -ieq $Receipt.Torrent -and [datetimeoffset]$last.WhenUtc -ge [datetimeoffset]$Proof.VerifiedUtc) 'Remux cleanup is not confirmed'
+    return ([datetimeoffset]$last.WhenUtc -le $Now.AddHours(-72))
+}
+
 function RP-VerifiedHash($Receipt){
     if(Test-Path -LiteralPath ([string]$Receipt.Backup) -PathType Leaf){
         RP-Safe ([string]$Receipt.Backup) 'F:\Media\HEVC\Rollback\Automated-HEVC'
@@ -86,7 +128,9 @@ function RP-VerifiedHash($Receipt){
         RP-Require ([string]$proof.$key -ceq [string]$Receipt.$key) "Retirement identity mismatch: $key"
     }
     RP-Require ((RP-Hash ([string]$proof.ReceiptPath)) -eq $proof.ReceiptSHA256) 'Retired receipt changed'
-    RP-Require ((RP-Hash ([string]$Receipt.Library)) -eq [string]$Receipt.EncodedHash) 'Retired backup library hash mismatch'
+    $remux=RP-Remux $Receipt
+    $expected=if($remux){$remux.OutputSHA256}else{$Receipt.EncodedHash}
+    RP-Require ((RP-Hash ([string]$Receipt.Library)) -eq $expected) 'Retired backup library hash mismatch'
     return [string]$proof.OriginalHash
 }
 function RP-Flatten($Value){foreach($v in $Value){if($v -is [array]){RP-Flatten $v}elseif($null -ne $v){$v}}}
@@ -147,6 +191,12 @@ function RP-ReviewExpiry($Entry,$Historical,[bool]$Apply) {
         RP-Require ([string]$r.$field -ceq [string]$disk.$field) "Receipt changed: $field"
     }
     $currentId=$id;$currentPath=$r.Library;$expected=$r.EncodedHash
+    $remux=RP-Remux $r
+    if($remux){
+        RP-Require ($null -eq $Historical) 'Reconcile superseded remux before retirement'
+        if(!(RP-RemuxDue $r $remux ([datetimeoffset]::UtcNow))){Log "HOLD remux ID=$id within 72 hours of confirmed cleanup";return}
+        $expected=$remux.OutputSHA256
+    }
     if($null -ne $Historical){
         RP-Require ($Historical.OldId -eq $id -and $Historical.HistoryKey -ceq $r.HistoryKey) 'Replacement identity changed'
         $currentId=$Historical.NewId;$currentPath=$Historical.CurrentPath;$expected=$Historical.CurrentSHA256
