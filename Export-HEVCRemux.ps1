@@ -2,7 +2,7 @@
 .SYNOPSIS
 Export a verified Matroska copy with the HEVC language policy applied.
 .DESCRIPTION
-Copy streams without encoding. Check retained packet payloads, track metadata, attachments and chapters before publishing a staged file. Never replace the library or change a torrent.
+Copy streams without encoding. Check retained packet payloads and timing, track metadata, attachments and chapters before publishing a staged file. Never replace the library or change a torrent.
 .PARAMETER Source
 Existing library MKV file. Required.
 .PARAMETER Directory
@@ -43,13 +43,24 @@ function Read-RemuxMetadata([string]$Path) {
     $json | ConvertFrom-Json -Depth 30
 }
 
-function Get-RemuxPayloads([string]$Path,$Streams) {
+function Get-RemuxPacketDigest([string]$Path,$Streams) {
     $media=@($Streams|Where-Object codec_type -in 'audio','video','subtitle')
     $maps=foreach($s in $media){'-map';"0:$($s.index)"}
-    $hashes=@(& ffmpeg -nostdin -v error -xerror -threads 1 -i $Path @maps -c copy -f streamhash -hash sha256 -)
-    $payloads=@($hashes -match '^\d+,\s*\d+,\s*(?:[avs],)?(?:SHA256=)?[a-fA-F0-9]{64}$')
-    if($LASTEXITCODE -or $payloads.Count -ne $media.Count){throw 'Stream hashing failed'}
-    $hashes -join "|"
+    # Hash the framehash output as a stream so packet timestamps and durations are checked in bounded memory.
+    $start=[Diagnostics.ProcessStartInfo]::new((Get-Command ffmpeg -CommandType Application | Select-Object -First 1).Source)
+    $start.UseShellExecute=$false
+    $start.CreateNoWindow=$true
+    $start.RedirectStandardOutput=$true
+    $options=@('-nostdin','-v','error','-xerror','-abort_on','empty_output','-copyts','-threads','1','-i',$Path)+$maps+
+        @('-c','copy','-copytb','1','-f','framehash','-hash','sha256','-')
+    foreach($arg in $options){$start.ArgumentList.Add($arg)}
+    $proc=[Diagnostics.Process]::Start($start)
+    try {
+        $digest=Get-FileHash -InputStream $proc.StandardOutput.BaseStream -Algorithm SHA256
+        $proc.WaitForExit()
+        if($proc.ExitCode -ne 0 -or !$digest.Hash){throw 'Packet hashing failed'}
+        $digest.Hash
+    } finally {$proc.Dispose()}
 }
 
 $inputFile=Get-Item -LiteralPath $Source
@@ -98,8 +109,8 @@ for($i=0;$i -lt $keep.Count;$i++){
 if(($before.chapters|ConvertTo-Json -Depth 5 -Compress) -cne ($after.chapters|ConvertTo-Json -Depth 5 -Compress)){
     throw 'Chapters changed'
 }
-if((Get-RemuxPayloads $inputFile.FullName $keep) -cne (Get-RemuxPayloads $partial $after.streams)){
-    throw 'Retained packet payloads differ'
+if((Get-RemuxPacketDigest $inputFile.FullName $keep) -cne (Get-RemuxPacketDigest $partial $after.streams)){
+    throw 'Retained packet payloads or timing differ'
 }
 $current=Get-Item -LiteralPath $inputFile.FullName
 if($inputFile.Length -ne $current.Length -or $inputFile.LastWriteTimeUtc -ne $current.LastWriteTimeUtc){
