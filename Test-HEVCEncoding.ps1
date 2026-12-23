@@ -183,6 +183,7 @@ function Get-HardlinkPaths([string]$Path) {
     Require ($LASTEXITCODE -eq 0) "Could not inspect hardlinks: $Path"
     return @($lines | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_.StartsWith('\Media\',[StringComparison]::OrdinalIgnoreCase) })
 }
+. (Join-Path $PSScriptRoot 'HEVCRollbackPolicy.ps1')
 function Probe-Media([string]$Path) {
     $result = & ffprobe -v error -show_streams -show_chapters -show_format -of json -i "$Path" 2>&1
     Require ($LASTEXITCODE -eq 0) "ffprobe failed: $Path : $($result -join ' ')"
@@ -252,7 +253,7 @@ function Get-Candidates {
         if ($files.Count -ne 1 -or [double]$files[0].progress -lt 0.999999 -or [int]$files[0].priority -le 0) { continue }
         if ([IO.Path]::GetExtension([string]$files[0].name) -ne '.mkv') { continue }
         $download = Get-MediaLocalPath (([string]$t.save_path).TrimEnd('/','\') + '/' + [string]$files[0].name)
-        if (-not $download.StartsWith('F:\Media\Downloads\Complete\sonarr\',[StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not $download.StartsWith('F:\Media\Torrenting\Seerr\Complete\sonarr\',[StringComparison]::OrdinalIgnoreCase)) { continue }
         if (-not (Test-Path -LiteralPath $download -PathType Leaf)) { continue }
         $downloadInfo = Get-Item -LiteralPath $download
         if ($downloadInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
@@ -264,7 +265,7 @@ function Get-Candidates {
         $libraryLinks = @($libraryLinks | Where-Object { $_ -ine $sourceRelative })
         if ($libraryLinks.Count -ne 1) { continue }
         $library = 'F:' + $libraryLinks[0]
-        if (-not $library.StartsWith('F:\Media\TV Shows\',[StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not $library.StartsWith('F:\Media\Final\TV Shows\',[StringComparison]::OrdinalIgnoreCase)) { continue }
         if (-not (Test-Path -LiteralPath $library -PathType Leaf)) { continue }
         if ((Get-Item -LiteralPath $library).Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
         $matches = @($records | Where-Object {
@@ -354,7 +355,7 @@ function Read-ProcessingHistory {
             while ($null -ne ($line = $reader.ReadLine())) {
                 $lineNumber++
                 Require (-not [string]::IsNullOrWhiteSpace($line)) "Blank journal line ${lineNumber}: manual review required"
-                try { $record = ConvertFrom-Json -InputObject $line -ErrorAction Stop }
+                try { $record = ConvertFrom-Json -InputObject (Convert-HEVCRecordPath $line) -ErrorAction Stop }
                 catch { throw "Corrupt processing journal at line $lineNumber. Refusing to encode: $($_.Exception.Message)" }
                 Require (-not [string]::IsNullOrWhiteSpace([string]$record.Key)) "Journal missing key at line $lineNumber"
                 Require ([string]$record.Status -in @('STARTED','VALIDATED_STAGED_ONLY','FAILED_REVIEW_REQUIRED','COMMITTED')) "Unknown journal status at line $lineNumber"

@@ -212,7 +212,7 @@ function Check-One([IO.DirectoryInfo]$Folder,$History,[object[]]$Events){
     Need (Same ([string]$m.EncodedFile) $stage) "Manifest path mismatch: $id"
     Need (Same ([string]$r.Library) ([string]$m.Original)) "Library path mismatch: $id"
     Need (Same ([string]$r.Torrent) ([string]$m.TorrentDownload)) "Torrent path mismatch: $id"
-    Need ([string]$r.Library -like 'F:\Media\TV Shows\*') "Unexpected library root ID $id"
+    Need ([string]$r.Library -like 'F:\Media\Final\TV Shows\*') "Unexpected library root ID $id"
     Need ([string]$r.Backup -like "F:\Media\HEVC\Rollback\Automated-HEVC\$id\*") "Unexpected backup root ID $id"
     $h=$History[[string]$m.HistoryKey]
     Need ($null -ne $h -and [string]$h.Status -eq 'COMMITTED') "History not committed: $id"

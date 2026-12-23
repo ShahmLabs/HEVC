@@ -45,6 +45,15 @@ def local(path):
     return ROOT.joinpath(*parts)
 
 
+def historical(path):
+    old = local(path)
+    for folder, new in (("Downloads/Complete", "Torrenting/Seerr/Complete"),
+                        ("Movies", "Final/Movies"), ("TV Shows", "Final/TV Shows")):
+        if old.is_relative_to(ROOT / folder):
+            return ROOT / new / old.relative_to(ROOT / folder)
+    return old
+
+
 def present(p, size):
     try:
         return (p.is_file() and p.resolve(strict=True) == p
@@ -161,7 +170,7 @@ def library(app, identities):
             events[owner].append((event, kind, title, info))
             source = info.get("droppedPath", "")
             if kind == 3 and digest and source.startswith("/data/"):
-                imports[digest.lower(), local(source)].append((owner, event, info))
+                imports[digest.lower(), historical(source)].append((owner, event, info))
     return imports, events, current
 
 
@@ -238,7 +247,7 @@ def disposition(t, member, path, dbs, seerr, ownership):
     app = t["category"]
     if app not in dbs:
         return "Unmanaged category", ""
-    allowed = (ROOT / "Downloads/Complete" / app, ROOT / "Torrenting/Seerr/Complete" / app)
+    allowed = (ROOT / "Torrenting/Seerr/Complete" / app,)
     if not any(path.is_relative_to(folder) for folder in allowed):
         return "Unexpected download root", ""
     imports, events, current = dbs[app]
@@ -250,14 +259,14 @@ def disposition(t, member, path, dbs, seerr, ownership):
         return "Import size or owner mismatch", ""
     external, file_id, final, size = current[owner]
     folder = "TV Shows" if app == "sonarr" else "Movies"
-    if not (final.is_relative_to(ROOT / folder) or final.is_relative_to(ROOT / "Final" / folder)):
+    if not (final.is_relative_to(ROOT / "Final" / folder)):
         return "Unexpected library root", ""
     if not present(final, size):
         return "Missing or changed library", str(final)
     if external not in seerr:
         return "Seerr availability unresolved", str(final)
     if int(info["fileId"]) == file_id:
-        if local(info["importedPath"]) != final:
+        if historical(info["importedPath"]) != final:
             return "Current import path mismatch", str(final)
         if removed:
             return "Archived", str(final)
@@ -275,14 +284,14 @@ def disposition(t, member, path, dbs, seerr, ownership):
         if (delete, new) != (5, 3):
             return "Complex replacement history", str(final)
         removed_size = int(detail.get("size") or 0)
-        if (detail.get("reason") != "Upgrade" or removed != info["importedPath"]
+        if (detail.get("reason") != "Upgrade" or historical(removed) != historical(info["importedPath"])
                 or int(replacement["fileId"]) in seen or removed_size <= 0
                 or (removed_size != int(info["size"])
                     and not (app == "sonarr" and recorded_encode(info, removed_size)))):
             return "Unverified replacement", str(final)
         seen.add(int(replacement["fileId"]))
         info = replacement
-    if (int(info["fileId"]) != file_id or local(info["importedPath"]) != final
+    if (int(info["fileId"]) != file_id or historical(info["importedPath"]) != final
             or int(info["size"]) != size):
         return "Unverified replacement", str(final)
     return "Upgrade recorded", str(final)
@@ -426,7 +435,7 @@ def main():
         for app, (_, _, current) in dbs.items():
             folder = "TV Shows" if app == "sonarr" else "Movies"
             for _, _, final, size in current.values():
-                if final.is_relative_to(ROOT / folder) or final.is_relative_to(ROOT / "Final" / folder):
+                if final.is_relative_to(ROOT / "Final" / folder):
                     by_size[size].add(final)
     ownership = Counter()
     hashes = set()

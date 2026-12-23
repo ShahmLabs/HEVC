@@ -66,7 +66,7 @@ $StageRetirementLedger=Join-Path 'D:\Services\HEVC' 'State\StagingRetirementTran
 $LegacyStageAbsenceEvidence = @(
     [pscustomobject]@{
         EpisodeFileId=4
-        HistoryKey='4|D1B54F2989ECA360823C7622ACA4302E3F7A239B48937F97DACDC5D8591B3A02|f:\media\tv shows\that time i got reincarnated as a slime\that time i got reincarnated as a slime - s04e17 - lubelius, the point of convergence webdl-1080p.mkv'
+        HistoryKey='4|D1B54F2989ECA360823C7622ACA4302E3F7A239B48937F97DACDC5D8591B3A02|f:\media\final\tv shows\that time i got reincarnated as a slime\that time i got reincarnated as a slime - s04e17 - lubelius, the point of convergence webdl-1080p.mkv'
         TorrentHash='6b55fc4f56a776365a1550be5246066bb9a05e4b'
         OriginalHash='D1B54F2989ECA360823C7622ACA4302E3F7A239B48937F97DACDC5D8591B3A02'
         EncodedHash='AF910AF2F1F7AF2EF084DB3C326EC42B1FF74A64BEFF0FE19428E5902B371F12'
@@ -77,11 +77,11 @@ $LegacyStageAbsenceEvidence = @(
         ManifestSHA256='64D5FE999B28EB12A275B493C9AB833F6A8D456FDD1A5ED1A7C0B1D1F6686BD9'
         ReceiptPath='F:\Media\HEVC\Rollback\Automated-HEVC\4\commit-20261123-072142.json'
         ReceiptSHA256='49339524240728238275216E6FB6C2A41181F295338CDDFD7062C54F8B2EDBF8'
-        LibraryPath='F:\Media\TV Shows\That Time I Got Reincarnated as a Slime\That Time I Got Reincarnated as a Slime - S04E17 - Lubelius, the Point of Convergence WEBDL-1080p.mkv'
+        LibraryPath='F:\Media\Final\TV Shows\That Time I Got Reincarnated as a Slime\That Time I Got Reincarnated as a Slime - S04E17 - Lubelius, the Point of Convergence WEBDL-1080p.mkv'
         LibraryHash='AF910AF2F1F7AF2EF084DB3C326EC42B1FF74A64BEFF0FE19428E5902B371F12'
         BackupPath='F:\Media\HEVC\Rollback\Automated-HEVC\4\original-20261123-072142.mkv'
         BackupHash='D1B54F2989ECA360823C7622ACA4302E3F7A239B48937F97DACDC5D8591B3A02'
-        TorrentPath='F:\Media\Downloads\Complete\sonarr\[Erai-raws] Tensei Shitara Slime Datta Ken 4th Season - 17 [1080p CR WEB-DL AVC AAC][MultiSub][9ECE705B].mkv'
+        TorrentPath='F:\Media\Torrenting\Seerr\Complete\sonarr\[Erai-raws] Tensei Shitara Slime Datta Ken 4th Season - 17 [1080p CR WEB-DL AVC AAC][MultiSub][9ECE705B].mkv'
         AbsenceEvidence='COORDINATOR_OBSERVED_ABSENT_CAUSE_UNKNOWN'
         AbsenceCause='UNKNOWN'
         EvidenceObservedLocal='2026-11-24 17:47:58'
@@ -89,7 +89,7 @@ $LegacyStageAbsenceEvidence = @(
     },
     [pscustomobject]@{
         EpisodeFileId=6
-        HistoryKey='6|2092D0E78420097C31E6568F6168199A4B31A0B118FC890DDF397EAAC6DA51AD|f:\media\tv shows\that time i got reincarnated as a slime\that time i got reincarnated as a slime - s04e24 - the hero awakens webdl-1080p.mkv'
+        HistoryKey='6|2092D0E78420097C31E6568F6168199A4B31A0B118FC890DDF397EAAC6DA51AD|f:\media\final\tv shows\that time i got reincarnated as a slime\that time i got reincarnated as a slime - s04e24 - the hero awakens webdl-1080p.mkv'
         TorrentHash='d665082ce8d007d287c8f180567c12d879f62663'
         OriginalHash='2092D0E78420097C31E6568F6168199A4B31A0B118FC890DDF397EAAC6DA51AD'
         EncodedHash='949620D0B07B2C51CDE14239E05851D37A842A3624A4F257125DF248E316EC64'
@@ -100,11 +100,11 @@ $LegacyStageAbsenceEvidence = @(
         ManifestSHA256='9F8F25C197AC83A563990B9DA50AE3FF3283C50056F8D3D22B2B7BC8F0593781'
         ReceiptPath='F:\Media\HEVC\Rollback\Automated-HEVC\6\commit-20261123-100705.json'
         ReceiptSHA256='08C472062E16F07104A958ADE0F160BE3911393F55E8331352D2F3C009B78FD4'
-        LibraryPath='F:\Media\TV Shows\That Time I Got Reincarnated as a Slime\That Time I Got Reincarnated as a Slime - S04E24 - The Hero Awakens WEBDL-1080p.mkv'
+        LibraryPath='F:\Media\Final\TV Shows\That Time I Got Reincarnated as a Slime\That Time I Got Reincarnated as a Slime - S04E24 - The Hero Awakens WEBDL-1080p.mkv'
         LibraryHash='949620D0B07B2C51CDE14239E05851D37A842A3624A4F257125DF248E316EC64'
         BackupPath='F:\Media\HEVC\Rollback\Automated-HEVC\6\original-20261123-100705.mkv'
         BackupHash='2092D0E78420097C31E6568F6168199A4B31A0B118FC890DDF397EAAC6DA51AD'
-        TorrentPath='F:\Media\Downloads\Complete\sonarr\[Erai-raws] Tensei Shitara Slime Datta Ken 4th Season - 24 [1080p CR WEB-DL AVC AAC][MultiSub][C84E0737].mkv'
+        TorrentPath='F:\Media\Torrenting\Seerr\Complete\sonarr\[Erai-raws] Tensei Shitara Slime Datta Ken 4th Season - 24 [1080p CR WEB-DL AVC AAC][MultiSub][C84E0737].mkv'
         AbsenceEvidence='COORDINATOR_OBSERVED_ABSENT_CAUSE_UNKNOWN'
         AbsenceCause='UNKNOWN'
         EvidenceObservedLocal='2026-11-24 17:50:51'
@@ -112,7 +112,7 @@ $LegacyStageAbsenceEvidence = @(
     },
     [pscustomobject]@{
         EpisodeFileId=92
-        HistoryKey='92|37418B7D05ACE36A90C005F984E753C5D7EBAA78DB141BDB59FC65CC55936530|f:\media\tv shows\that time i got reincarnated as a slime\that time i got reincarnated as a slime - s04e16 - gran, the hero of dawn webdl-1080p.mkv'
+        HistoryKey='92|37418B7D05ACE36A90C005F984E753C5D7EBAA78DB141BDB59FC65CC55936530|f:\media\final\tv shows\that time i got reincarnated as a slime\that time i got reincarnated as a slime - s04e16 - gran, the hero of dawn webdl-1080p.mkv'
         TorrentHash='edaba52247031f5f5a5b7135a5e587cd2397ff3c'
         OriginalHash='37418B7D05ACE36A90C005F984E753C5D7EBAA78DB141BDB59FC65CC55936530'
         EncodedHash='11086EEF7B96324BEEE6C70959519392583E08DEFA588CCEC76E948FAA7C0D98'
@@ -123,11 +123,11 @@ $LegacyStageAbsenceEvidence = @(
         ManifestSHA256='654B117281392F511FFE7288975C103A57F12F101C92FE8E09C2F98EEA9F2CE3'
         ReceiptPath='F:\Media\HEVC\Rollback\Automated-HEVC\92\commit-20261124-112112.json'
         ReceiptSHA256='C04110168C8FC7E5CD9B2E3F89D87FCA987701BD29ADBBB48D54225B458629A5'
-        LibraryPath='F:\Media\TV Shows\That Time I Got Reincarnated as a Slime\That Time I Got Reincarnated as a Slime - S04E16 - Gran, the Hero of Dawn WEBDL-1080p.mkv'
+        LibraryPath='F:\Media\Final\TV Shows\That Time I Got Reincarnated as a Slime\That Time I Got Reincarnated as a Slime - S04E16 - Gran, the Hero of Dawn WEBDL-1080p.mkv'
         LibraryHash='11086EEF7B96324BEEE6C70959519392583E08DEFA588CCEC76E948FAA7C0D98'
         BackupPath='F:\Media\HEVC\Rollback\Automated-HEVC\92\original-20261124-112112.mkv'
         BackupHash='37418B7D05ACE36A90C005F984E753C5D7EBAA78DB141BDB59FC65CC55936530'
-        TorrentPath='F:\Media\Downloads\Complete\sonarr\[Erai-raws] Tensei Shitara Slime Datta Ken 4th Season - 16 [1080p CR WEB-DL AVC AAC][MultiSub][6D612764].mkv'
+        TorrentPath='F:\Media\Torrenting\Seerr\Complete\sonarr\[Erai-raws] Tensei Shitara Slime Datta Ken 4th Season - 16 [1080p CR WEB-DL AVC AAC][MultiSub][6D612764].mkv'
         AbsenceEvidence='RETENTION_LOG_CONFIRMED'
         AbsenceCause='RETENTION_REMOVED_STAGE_FILE'
         EvidenceObservedLocal='2026-11-24 15:57:17'
@@ -135,7 +135,7 @@ $LegacyStageAbsenceEvidence = @(
     },
     [pscustomobject]@{
         EpisodeFileId=93
-        HistoryKey='93|6DF5811442D6B52241E11488EEDC312FF501B4A37062F9E06D70526C06482D8B|f:\media\tv shows\that time i got reincarnated as a slime\that time i got reincarnated as a slime - s04e14 - the black numbers webdl-1080p.mkv'
+        HistoryKey='93|6DF5811442D6B52241E11488EEDC312FF501B4A37062F9E06D70526C06482D8B|f:\media\final\tv shows\that time i got reincarnated as a slime\that time i got reincarnated as a slime - s04e14 - the black numbers webdl-1080p.mkv'
         TorrentHash='fff5c73295a818282297823524e15776603bfe75'
         OriginalHash='6DF5811442D6B52241E11488EEDC312FF501B4A37062F9E06D70526C06482D8B'
         EncodedHash='9E0846BB9603361ABB458F18E2593145059900282E878018090352D1595C7DD4'
@@ -146,11 +146,11 @@ $LegacyStageAbsenceEvidence = @(
         ManifestSHA256='771D07512EC23B51A1E6311984917FBA60068EA69DA60178E574950826CCA451'
         ReceiptPath='F:\Media\HEVC\Rollback\Automated-HEVC\93\commit-20261124-175836.json'
         ReceiptSHA256='29CFC85B8D944A6E4EC4C0DD2873E511639F6107BBF3BD7EFEE109E1ADA8FC63'
-        LibraryPath='F:\Media\TV Shows\That Time I Got Reincarnated as a Slime\That Time I Got Reincarnated as a Slime - S04E14 - The Black Numbers WEBDL-1080p.mkv'
+        LibraryPath='F:\Media\Final\TV Shows\That Time I Got Reincarnated as a Slime\That Time I Got Reincarnated as a Slime - S04E14 - The Black Numbers WEBDL-1080p.mkv'
         LibraryHash='9E0846BB9603361ABB458F18E2593145059900282E878018090352D1595C7DD4'
         BackupPath='F:\Media\HEVC\Rollback\Automated-HEVC\93\original-20261124-175836.mkv'
         BackupHash='6DF5811442D6B52241E11488EEDC312FF501B4A37062F9E06D70526C06482D8B'
-        TorrentPath='F:\Media\Downloads\Complete\sonarr\[Erai-raws] Tensei Shitara Slime Datta Ken 4th Season - 14 [1080p CR WEB-DL AVC AAC][MultiSub][14DC8D35].mkv'
+        TorrentPath='F:\Media\Torrenting\Seerr\Complete\sonarr\[Erai-raws] Tensei Shitara Slime Datta Ken 4th Season - 14 [1080p CR WEB-DL AVC AAC][MultiSub][14DC8D35].mkv'
         AbsenceEvidence='RETENTION_LOG_CONFIRMED'
         AbsenceCause='RETENTION_REMOVED_STAGE_FILE'
         EvidenceObservedLocal='2026-11-24 20:23:18'
@@ -158,7 +158,7 @@ $LegacyStageAbsenceEvidence = @(
     },
     [pscustomobject]@{
         EpisodeFileId=95
-        HistoryKey='95|E0A7DD98A06AC01F49F4C94C18B12F9E4E48076AC53B2F6F719485B44A44E971|f:\media\tv shows\that time i got reincarnated as a slime\that time i got reincarnated as a slime - s04e15 - an unsettling feeling webdl-1080p.mkv'
+        HistoryKey='95|E0A7DD98A06AC01F49F4C94C18B12F9E4E48076AC53B2F6F719485B44A44E971|f:\media\final\tv shows\that time i got reincarnated as a slime\that time i got reincarnated as a slime - s04e15 - an unsettling feeling webdl-1080p.mkv'
         TorrentHash='c36cc05f3865b74b8e8ac4d4abc3a8881d67cd35'
         OriginalHash='E0A7DD98A06AC01F49F4C94C18B12F9E4E48076AC53B2F6F719485B44A44E971'
         EncodedHash='D2D05E829BADC1FFD7DB4A16E0C0C65D645DC67A0E3BEACC598C6D766D5912B2'
@@ -169,11 +169,11 @@ $LegacyStageAbsenceEvidence = @(
         ManifestSHA256='ED8AE7B65B275BAA96D35D7E156FDBB1D8C13A232E73688CAB08A5FB5549A552'
         ReceiptPath='F:\Media\HEVC\Rollback\Automated-HEVC\95\commit-20261123-084418.json'
         ReceiptSHA256='3081AE3AC70958815609715CAED8A27A4FCAAF43FA2A8793C9E0734CC766D23B'
-        LibraryPath='F:\Media\TV Shows\That Time I Got Reincarnated as a Slime\That Time I Got Reincarnated as a Slime - S04E15 - An Unsettling Feeling WEBDL-1080p.mkv'
+        LibraryPath='F:\Media\Final\TV Shows\That Time I Got Reincarnated as a Slime\That Time I Got Reincarnated as a Slime - S04E15 - An Unsettling Feeling WEBDL-1080p.mkv'
         LibraryHash='D2D05E829BADC1FFD7DB4A16E0C0C65D645DC67A0E3BEACC598C6D766D5912B2'
         BackupPath='F:\Media\HEVC\Rollback\Automated-HEVC\95\original-20261123-084418.mkv'
         BackupHash='E0A7DD98A06AC01F49F4C94C18B12F9E4E48076AC53B2F6F719485B44A44E971'
-        TorrentPath='F:\Media\Downloads\Complete\sonarr\[Erai-raws] Tensei Shitara Slime Datta Ken 4th Season - 15 [1080p CR WEB-DL AVC AAC][MultiSub][D64D3982].mkv'
+        TorrentPath='F:\Media\Torrenting\Seerr\Complete\sonarr\[Erai-raws] Tensei Shitara Slime Datta Ken 4th Season - 15 [1080p CR WEB-DL AVC AAC][MultiSub][D64D3982].mkv'
         AbsenceEvidence='COORDINATOR_OBSERVED_ABSENT_CAUSE_UNKNOWN'
         AbsenceCause='UNKNOWN'
         EvidenceObservedLocal='2026-11-24 18:04:20'
@@ -181,7 +181,7 @@ $LegacyStageAbsenceEvidence = @(
     },
     [pscustomobject]@{
         EpisodeFileId=116
-        HistoryKey='116|A1E3196C92DA96A291F6C003AF01E3240678E0756BF49C7E27E372E4163F2A17|f:\media\tv shows\rick and morty\rick and morty - s05e07 - gotron jerrysis rickvangelion webrip-1080p.mkv'
+        HistoryKey='116|A1E3196C92DA96A291F6C003AF01E3240678E0756BF49C7E27E372E4163F2A17|f:\media\final\tv shows\rick and morty\rick and morty - s05e07 - gotron jerrysis rickvangelion webrip-1080p.mkv'
         TorrentHash='b12f104b7907a6440b1d21f8037032189b46e975'
         OriginalHash='A1E3196C92DA96A291F6C003AF01E3240678E0756BF49C7E27E372E4163F2A17'
         EncodedHash='CC79889FEC1C5DFE0ABFC6CAFB1704253F1EE25D1CEAAAB93875EAEDBB4B7CAA'
@@ -192,11 +192,11 @@ $LegacyStageAbsenceEvidence = @(
         ManifestSHA256='93F4AD19F3BAD6D3869BE92FCD9EEE3A974BED3071FCB86AEFB2B62E5877DFE6'
         ReceiptPath='F:\Media\HEVC\Rollback\Automated-HEVC\116\commit-20261124-070134.json'
         ReceiptSHA256='6183D03761FD068A07145C3B4692E658D87D9AEC148272F275E80E7814D1B604'
-        LibraryPath='F:\Media\TV Shows\Rick and Morty\Rick and Morty - S05E07 - Gotron Jerrysis Rickvangelion WEBRip-1080p.mkv'
+        LibraryPath='F:\Media\Final\TV Shows\Rick and Morty\Rick and Morty - S05E07 - Gotron Jerrysis Rickvangelion WEBRip-1080p.mkv'
         LibraryHash='CC79889FEC1C5DFE0ABFC6CAFB1704253F1EE25D1CEAAAB93875EAEDBB4B7CAA'
         BackupPath='F:\Media\HEVC\Rollback\Automated-HEVC\116\original-20261124-070134.mkv'
         BackupHash='A1E3196C92DA96A291F6C003AF01E3240678E0756BF49C7E27E372E4163F2A17'
-        TorrentPath='F:\Media\Downloads\Complete\sonarr\Rick.and.Morty.S05E07.Gotron.Jerrysis.Rickvangelion.1080p.WEBRip.DDP5.1.x264-NOGRP[eztv.re].mkv'
+        TorrentPath='F:\Media\Torrenting\Seerr\Complete\sonarr\Rick.and.Morty.S05E07.Gotron.Jerrysis.Rickvangelion.1080p.WEBRip.DDP5.1.x264-NOGRP[eztv.re].mkv'
         AbsenceEvidence='RETENTION_LOG_CONFIRMED'
         AbsenceCause='RETENTION_REMOVED_STAGE_FILE'
         EvidenceObservedLocal='2026-11-24 10:27:01'
@@ -204,7 +204,7 @@ $LegacyStageAbsenceEvidence = @(
     },
     [pscustomobject]@{
         EpisodeFileId=127
-        HistoryKey='127|5EA6DC8D93F7ED2170947853FD734D1DC228CF15C0653405F0D795EB6CD5EE17|f:\media\tv shows\that time i got reincarnated as a slime\that time i got reincarnated as a slime - s04e04 - invitation webdl-1080p.mkv'
+        HistoryKey='127|5EA6DC8D93F7ED2170947853FD734D1DC228CF15C0653405F0D795EB6CD5EE17|f:\media\final\tv shows\that time i got reincarnated as a slime\that time i got reincarnated as a slime - s04e04 - invitation webdl-1080p.mkv'
         TorrentHash='bc178403ff339550fdf45f31f57929bdb58ef435'
         OriginalHash='5EA6DC8D93F7ED2170947853FD734D1DC228CF15C0653405F0D795EB6CD5EE17'
         EncodedHash='7198E2E5AFEEE4EA8C23B27B3BA12CD2D16201443678F5F65ADD3CA2A37F746E'
@@ -215,11 +215,11 @@ $LegacyStageAbsenceEvidence = @(
         ManifestSHA256='603D13AFC3C1D2F0B395769FE81389E8B92431D6AEEAF8C802286B9B5B1EF782'
         ReceiptPath='F:\Media\HEVC\Rollback\Automated-HEVC\127\commit-20261124-075043.json'
         ReceiptSHA256='0B4377BBF4C9A780A694FFDBE4EBEB21112611F52232453805D1F9E89F55E591'
-        LibraryPath='F:\Media\TV Shows\That Time I Got Reincarnated as a Slime\That Time I Got Reincarnated as a Slime - S04E04 - Invitation WEBDL-1080p.mkv'
+        LibraryPath='F:\Media\Final\TV Shows\That Time I Got Reincarnated as a Slime\That Time I Got Reincarnated as a Slime - S04E04 - Invitation WEBDL-1080p.mkv'
         LibraryHash='7198E2E5AFEEE4EA8C23B27B3BA12CD2D16201443678F5F65ADD3CA2A37F746E'
         BackupPath='F:\Media\HEVC\Rollback\Automated-HEVC\127\original-20261124-075043.mkv'
         BackupHash='5EA6DC8D93F7ED2170947853FD734D1DC228CF15C0653405F0D795EB6CD5EE17'
-        TorrentPath='F:\Media\Downloads\Complete\sonarr\[Asakura] Tensei Shitara Slime Datta Ken 4th Season - 04 [1080p WEB AAC x264] [069DF8B0].mkv'
+        TorrentPath='F:\Media\Torrenting\Seerr\Complete\sonarr\[Asakura] Tensei Shitara Slime Datta Ken 4th Season - 04 [1080p WEB AAC x264] [069DF8B0].mkv'
         AbsenceEvidence='RETENTION_LOG_CONFIRMED'
         AbsenceCause='RETENTION_REMOVED_STAGE_FILE'
         EvidenceObservedLocal='2026-11-24 10:30:45'
@@ -500,10 +500,10 @@ function Get-RetainedOriginal($M,$Record,[int]$Id) {
     Require (Test-HEVCRejection $M) 'Unverified savings or quality rejection'
     Require ($Record.Status -eq 'FAILED_REVIEW_REQUIRED' -and $Record.Detail -ceq $M.Error -and $Record.EpisodeFileId -eq $Id) 'Rejection history mismatch'
     Require ($Record.TorrentHash -ieq $M.TorrentHash -and $Record.SourceSHA256 -ieq $M.SourceSHA256 -and $Record.Key -ceq $M.HistoryKey) 'Rejection identity mismatch'
-    Require ((Same $Record.Source $M.Original) -and (Under $M.Original 'F:\Media\TV Shows') -and (Under $M.TorrentDownload 'F:\Media\Downloads\Complete\sonarr')) 'Rejected source path mismatch'
+    Require ((Same $Record.Source $M.Original) -and (Under $M.Original 'F:\Media\Final\TV Shows') -and (Under $M.TorrentDownload 'F:\Media\Torrenting\Seerr\Complete\sonarr')) 'Rejected source path mismatch'
     Require (!(Test-Path -LiteralPath (Join-Path $Rollbacks ([string]$Id)))) 'Competing rollback receipt or backup'
-    RP-Safe $M.Original 'F:\Media\TV Shows'
-    RP-Safe $M.TorrentDownload 'F:\Media\Downloads\Complete\sonarr'
+    RP-Safe $M.Original 'F:\Media\Final\TV Shows'
+    RP-Safe $M.TorrentDownload 'F:\Media\Torrenting\Seerr\Complete\sonarr'
     RP-Safe (Join-Path $Stages "$Id\Result.json") $Stages
     $links=@(& fsutil.exe hardlink list $M.Original)
     Require ($LASTEXITCODE -eq 0 -and $links.Count -eq 2 -and $links -contains $M.Original.Substring(2) -and $links -contains $M.TorrentDownload.Substring(2)) 'Expected exactly the original library and torrent links'
@@ -563,8 +563,8 @@ function CheckCandidate([object]$M,[object[]]$Torrents,[object[]]$SonarrFiles,[h
         Require (Same ([string]$r.Torrent) (LocalPath ([string]$M.TorrentDownload))) "ID $id torrent path mismatch"
         Require (Same ([string]$r.Encoded) (LocalPath ([string]$M.EncodedFile))) "ID $id staging path mismatch"
         Require (-not (Same ([string]$r.Library) ([string]$r.Torrent))) "ID $id library is download path"
-        Require (Under ([string]$r.Library) 'F:\Media\TV Shows') "ID $id unexpected Sonarr library root"
-        Require (Under ([string]$r.Torrent) 'F:\Media\Downloads\Complete\sonarr') "ID $id unexpected torrent download root"
+        Require (Under ([string]$r.Library) 'F:\Media\Final\TV Shows') "ID $id unexpected Sonarr library root"
+        Require (Under ([string]$r.Torrent) 'F:\Media\Torrenting\Seerr\Complete\sonarr') "ID $id unexpected torrent download root"
         Require (Under ([string]$r.Backup) (Join-Path $Rollbacks ([string]$id))) "ID $id unexpected backup location"
         Require (Under ([string]$r.Encoded) (Join-Path $Stages ([string]$id))) "ID $id unexpected staging location"
         $stagePath=LocalPath ([string]$M.EncodedFile)
@@ -645,7 +645,7 @@ function CheckCandidate([object]$M,[object[]]$Torrents,[object[]]$SonarrFiles,[h
     $relative=[string]$torrentFiles[0].name
     Require (-not [IO.Path]::IsPathRooted($relative) -and $relative -notmatch '[/\\]' -and $relative -notmatch '^\.\.?$') "ID $id requires a single file directly in the download root"
     Require (Same (LocalPath (([string]$t.save_path).TrimEnd('/','\')+'/'+$relative.Replace('\','/'))) ([string]$r.Torrent)) "ID $id computed qBittorrent file path mismatch"
-    Require ((Split-Path -LiteralPath $r.Torrent) -ieq 'F:\Media\Downloads\Complete\sonarr') 'Unexpected download parent'
+    Require ((Split-Path -LiteralPath $r.Torrent) -ieq 'F:\Media\Torrenting\Seerr\Complete\sonarr') 'Unexpected download parent'
     foreach($other in $Torrents) {
         if([string]$other.hash -ieq $torrentHash){continue}
         if(-not [string]::IsNullOrWhiteSpace([string]$other.content_path)) {
@@ -731,7 +731,7 @@ function Invoke-GroupArchive($Rows) {
         Require ($receipt.Status -eq 'LIBRARY_VERIFIED' -and $receipt.Member.MemberKey -eq $row.MemberKey -and
             $receipt.JellyfinId -eq $row.JellyfinId -and (Same $receipt.Member.Library $row.Library) -and
             (Same $receipt.Member.Download $row.Download)) 'Receipt identity changed'
-        RP-Safe $row.Download (Join-Path 'F:\Media\Downloads\Complete' $row.Category)
+        RP-Safe $row.Download (Join-Path 'F:\Media\Torrenting\Seerr\Complete' $row.Category)
         RP-Safe $row.Library 'F:\Media'
         Require (!(Same $row.Library $row.Download) -and (Hash $row.Library) -eq $receipt.OutputHash -and
             (Hash $row.Download) -eq $receipt.OriginalHash) 'Archive content changed'
@@ -841,12 +841,12 @@ function SelfTest {
     Require (($now-$fifteen).TotalSeconds -ge 14*86400) 'Age cutoff test failed'
     Require ((1.99 -lt 2) -and (2.0 -ge 2) -and (($now-$one).TotalSeconds -lt 14*86400)) 'Ratio-or-age gate test failed' 
     Require ((-not (Same 'F:\Media\A.mkv' 'F:\Media\B.mkv'))) 'Path comparison failed'
-    Require ((LocalPath '/data/Downloads/Complete/sonarr/sample.mkv') -ieq 'F:\Media\Downloads\Complete\sonarr\sample.mkv') 'Docker path mapping self-test failed'
+    Require ((LocalPath '/data/Torrenting/Seerr/Complete/sonarr/sample.mkv') -ieq 'F:\Media\Torrenting\Seerr\Complete\sonarr\sample.mkv') 'Docker path mapping self-test failed'
     $sample=@([pscustomobject]@{id=1},[pscustomobject]@{id=2})
     $nested=@(,$sample)
     $flattened=@(ExpandApiRecords $nested)
     Require ($flattened.Count -eq 2 -and [int]$flattened[0].id -eq 1 -and [int]$flattened[1].id -eq 2) 'Nested API response normalization failed'
-    $fixtureRetirement=[pscustomobject]@{State='CONFIRMED';EpisodeFileId=7;HistoryKey='fixture-key';StagePath='F:\Media\HEVC\Staging\7\validated.hevc.mkv';EncodedHash=('A'*64);LibraryPath='F:\Media\TV Shows\fixture.mkv';LibraryHash=('A'*64);BackupPath='F:\Media\HEVC\Rollback\Automated-HEVC\7\original.mkv';OriginalHash=('B'*64);TorrentPath='F:\Media\Downloads\Complete\sonarr\fixture.mkv';TorrentHash=('c'*40);ManifestPath='F:\Media\HEVC\Staging\7\Result.json';ManifestSHA256=('D'*64);ReceiptPath='F:\Media\HEVC\Rollback\Automated-HEVC\7\commit-fixture.json';ReceiptSHA256=('E'*64)}
+    $fixtureRetirement=[pscustomobject]@{State='CONFIRMED';EpisodeFileId=7;HistoryKey='fixture-key';StagePath='F:\Media\HEVC\Staging\7\validated.hevc.mkv';EncodedHash=('A'*64);LibraryPath='F:\Media\Final\TV Shows\fixture.mkv';LibraryHash=('A'*64);BackupPath='F:\Media\HEVC\Rollback\Automated-HEVC\7\original.mkv';OriginalHash=('B'*64);TorrentPath='F:\Media\Torrenting\Seerr\Complete\sonarr\fixture.mkv';TorrentHash=('c'*40);ManifestPath='F:\Media\HEVC\Staging\7\Result.json';ManifestSHA256=('D'*64);ReceiptPath='F:\Media\HEVC\Rollback\Automated-HEVC\7\commit-fixture.json';ReceiptSHA256=('E'*64)}
     $fixtureManifest=[pscustomobject]@{HistoryKey='fixture-key';TorrentHash=('c'*40)}
     $fixtureReceipt=[pscustomobject]@{EncodedHash=('A'*64);OriginalHash=('B'*64)}
     AssertRetirementEvidence $fixtureRetirement 7 $fixtureManifest $fixtureReceipt $fixtureRetirement.StagePath $fixtureRetirement.LibraryPath $fixtureRetirement.BackupPath $fixtureRetirement.TorrentPath $fixtureRetirement.ManifestPath ('D'*64) $fixtureRetirement.ReceiptPath ('E'*64)
@@ -986,7 +986,7 @@ try {
         if (Test-Path -LiteralPath (Join-Path 'D:\Services\HEVC' 'State\MaintenanceDrain.request.json')) {
             Log 'DRAINED: cleanup stopped after revalidation and before deletion intent';return
         }
-        Require ((Split-Path -LiteralPath $checked.Download) -ieq 'F:\Media\Downloads\Complete\sonarr') 'Unexpected payload parent'
+        Require ((Split-Path -LiteralPath $checked.Download) -ieq 'F:\Media\Torrenting\Seerr\Complete\sonarr') 'Unexpected payload parent'
         AppendLedger $hash $id 'INTENT' $candidate.Download
         Protect-TorrentEntry $checked
         $path=$checked.Download
@@ -994,7 +994,7 @@ try {
         Require ((Hash $checked.Library) -ceq $checked.EncodedSHA) 'Library changed during archiving'
         Assert-LibraryAvailability $id $checked.Library
         $item=Get-Item -LiteralPath $path -Force
-        Require ($item.FullName -ieq $path -and $item.DirectoryName -ieq 'F:\Media\Downloads\Complete\sonarr') 'Expected a direct Sonarr download'
+        Require ($item.FullName -ieq $path -and $item.DirectoryName -ieq 'F:\Media\Torrenting\Seerr\Complete\sonarr') 'Expected a direct Sonarr download'
         for($dir=$item.Directory;$dir;$dir=$dir.Parent){
             Require (-not ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Linked download directory'
         }

@@ -45,7 +45,15 @@ function Convert-HEVCRecordPath {
     [CmdletBinding()]
     param([Parameter(ValueFromPipeline)][string]$Json)
     process {
-        $Json.Replace('"F:\\Media\\HEVC-Rollback\\','"F:\\Media\\HEVC\\Rollback\\',[StringComparison]::OrdinalIgnoreCase).
+        $Json.Replace('F:\\Media\\Movies\\','F:\\Media\\Final\\Movies\\').
+            Replace('f:\\media\\movies\\','f:\\media\\final\\movies\\').
+            Replace('F:\\Media\\TV Shows\\','F:\\Media\\Final\\TV Shows\\').
+            Replace('f:\\media\\tv shows\\','f:\\media\\final\\tv shows\\').
+            Replace('F:\\Media\\Downloads\\Complete\\','F:\\Media\\Torrenting\\Seerr\\Complete\\').
+            Replace('f:\\media\\downloads\\complete\\','f:\\media\\torrenting\\seerr\\complete\\').
+            Replace('F:\\Media\\Downloads\\Incomplete\\','F:\\Media\\Torrenting\\Seerr\\Incomplete\\').
+            Replace('f:\\media\\downloads\\incomplete\\','f:\\media\\torrenting\\seerr\\incomplete\\').
+            Replace('"F:\\Media\\HEVC-Rollback\\','"F:\\Media\\HEVC\\Rollback\\',[StringComparison]::OrdinalIgnoreCase).
             Replace('"F:\\Media\\HEVC-Staging\\','"F:\\Media\\HEVC\\Staging\\',[StringComparison]::OrdinalIgnoreCase).
             Replace('"F:\\Media\\HEVC-Recovery-Archive\\','"F:\\Media\\HEVC\\RecoveryArchive\\',[StringComparison]::OrdinalIgnoreCase).
             Replace('"D:\\Docker\\Reports\\Media-HEVC-Worker\\','"D:\\Services\\HEVC\\Reports\\',[StringComparison]::OrdinalIgnoreCase)
@@ -201,7 +209,7 @@ function RP-ReviewExpiry($Entry,$Historical,[bool]$Apply) {
         RP-Require ($Historical.OldId -eq $id -and $Historical.HistoryKey -ceq $r.HistoryKey) 'Replacement identity changed'
         $currentId=$Historical.NewId;$currentPath=$Historical.CurrentPath;$expected=$Historical.CurrentSHA256
     }
-    RP-Safe $currentPath 'F:\Media\TV Shows'
+    RP-Safe $currentPath 'F:\Media\Final\TV Shows'
     $current=Get-SonarrRecord $currentId
     RP-Require ((Local-Path $current.path) -ieq $currentPath -and $current.size -eq (Get-Item -LiteralPath $currentPath).Length) 'Sonarr metadata mismatch'
     [xml]$cfg=Get-Content -LiteralPath $SonarrConfig -Raw

@@ -52,8 +52,8 @@ $NewTask='CoordinateEncoding'
 $Installed=Join-Path $Root 'Invoke-HEVCUnattended.ps1'
 $Launcher=Join-Path $Root 'LaunchHEVCUnattended.vbs'
 $Logs=Join-Path 'D:\Services\HEVC' 'Logs\Unattended'
-$ExpectedWorker='F2E43007C927CE852D087F544EB8629337EF17539328F07B4C909839FA8DD396'
-$ExpectedCommit='219B78BFDE288B2A9FDC99F0071A2BFE5427EAA00C2AADE2C0352BEFD756ABC1'
+$ExpectedWorker='1BD4682CC945BCA95299B43BE23EB03EC7B95928FC01175373BDD770C3E8BB99'
+$ExpectedCommit='1FD47F4194B03B71567F6FC081A81DE77E9A6F22D7B927F48B28367B6A8ECFEE'
 $SonarrBase='http://127.0.0.1:8989/api/v3'
 $SonarrConfig='D:\Docker\Volumes\sonarr\config.xml'
 $script:LogFile=$null
@@ -255,7 +255,7 @@ function Assert-BValidatedRecovery([object]$Record,[System.Collections.IDictiona
     # Guarded commit retains independent stream, size, hardlink, Sonarr and hash preflight.
 }
 function Recover-BStarted {
-    param([string]$LibraryRoot='F:\Media\TV Shows',[string]$WorkerMutexName='Local\MediaHEVCValidationWorker')
+    param([string]$LibraryRoot='F:\Media\Final\TV Shows',[string]$WorkerMutexName='Local\MediaHEVCValidationWorker')
     $guard=[Threading.Mutex]::new($false,$WorkerMutexName)
     $held=$false
     try {
@@ -511,7 +511,7 @@ function Get-V501HistoricalRollbackHash($Receipt,$Historical) {
         Assert ([int]$Historical.NewId -gt 0 -and [int]$Historical.NewId -ne [int]$Historical.OldId -and [int]$Historical.DeleteEventId -gt 0 -and [int]$Historical.ImportEventId -gt [int]$Historical.DeleteEventId) 'Upgrade proof mismatch'
     }
     $path=[string]$Historical.CurrentPath
-    RP-Safe $path 'F:\Media\TV Shows'
+    RP-Safe $path 'F:\Media\Final\TV Shows'
     $before=Get-Item -LiteralPath $path -ErrorAction Stop
     Assert ($before.Length -gt 0 -and [string]$Historical.CurrentSHA256 -match '^[a-fA-F0-9]{64}$') 'Invalid replacement identity'
     Assert ((SHA $path) -eq [string]$Historical.CurrentSHA256) 'Historical replacement changed since Sonarr verification'

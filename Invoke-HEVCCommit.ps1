@@ -150,9 +150,9 @@ function Preflight([int]$Id) {
     $library=[IO.Path]::GetFullPath([string]$s.Original)
     $encoded=[IO.Path]::GetFullPath([string]$s.EncodedFile)
     $download=[IO.Path]::GetFullPath([string]$s.TorrentDownload)
-    Assert ($library.StartsWith('F:\Media\TV Shows\',[StringComparison]::OrdinalIgnoreCase)) 'Library path outside TV Shows'
+    Assert ($library.StartsWith('F:\Media\Final\TV Shows\',[StringComparison]::OrdinalIgnoreCase)) 'Library path outside TV Shows'
     Assert ($encoded.StartsWith((Join-Path $StageRoot ([string]$Id))+'\',[StringComparison]::OrdinalIgnoreCase)) 'Staged path outside this episode folder'
-    Assert ($download.StartsWith('F:\Media\Downloads\Complete\sonarr\',[StringComparison]::OrdinalIgnoreCase)) 'Download outside Sonarr download root'
+    Assert ($download.StartsWith('F:\Media\Torrenting\Seerr\Complete\sonarr\',[StringComparison]::OrdinalIgnoreCase)) 'Download outside Sonarr download root'
     foreach($p in @($library,$encoded,$download)) {
         Assert (Test-Path -LiteralPath $p -PathType Leaf) "File missing: $p"
         Assert (-not ((Get-Item -LiteralPath $p).Attributes -band [IO.FileAttributes]::ReparsePoint)) "Reparse point refused: $p"
