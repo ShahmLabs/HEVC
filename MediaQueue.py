@@ -345,7 +345,11 @@ def member_progress(torrent, members, checks):
                     or receipt["OriginalHash"] != stage["SourceSHA256"]):
                 continue
             source = member["path"]
-            if source.stat().st_nlink != 2:
+            retired = receipt.get("Retirement")
+            if retired and (retired["State"] != "CONFIRMED" or not retired["ConfirmedUtc"]
+                            or receipt["Action"] == "Keep original"):
+                continue
+            if source.stat().st_nlink != (1 if retired else 2):
                 continue
             if receipt["Action"] == "Keep original":
                 if (member["evidence"] != "Current hard link" or receipt["Backup"]
@@ -355,8 +359,12 @@ def member_progress(torrent, members, checks):
                 backup = directory / "Original.mkv"
                 if (receipt["Action"] not in ("Use encode", "Use remux")
                         or member["evidence"] != "Distinct copy" or final.stat().st_nlink != 1
-                        or Path(receipt["Backup"]) != backup or backup.resolve(strict=True) != backup
-                        or not backup.samefile(source)):
+                        or Path(receipt["Backup"]) != backup):
+                    continue
+                if retired:
+                    if backup.exists() or backup.is_symlink():
+                        continue
+                elif backup.resolve(strict=True) != backup or not backup.samefile(source):
                     continue
             for file, field in ((source, "Source"), (final, "Output")):
                 stat = file.stat()

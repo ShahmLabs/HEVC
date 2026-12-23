@@ -535,7 +535,8 @@ function Get-MemberGroup([string]$Key,$Inventory) {
         Require ($row.TorrentDecision -eq 'Inspect codecs' -and $row.QBitState -eq 'stoppedUP' -and
             $row.MemberAction -in 'Encode candidate','Remux candidate','Keep original','Verified' -and
             $row.Category -in 'sonarr','radarr' -and [long]$row.ArrFileId -gt 0 -and [long]$row.ArrOwnerId -gt 0 -and
-            [long]$row.SeerrExternalId -gt 0 -and $row.LinkCount -eq '2' -and !$row.OwnershipHold) 'Torrent group is on hold'
+            [long]$row.SeerrExternalId -gt 0 -and !$row.OwnershipHold -and
+            ($row.LinkCount -eq '2' -or ($row.MemberAction -eq 'Verified' -and $row.LinkCount -eq '1'))) 'Torrent group is on hold'
     }
     $rows | Sort-Object { [int]$_.Index }
 }

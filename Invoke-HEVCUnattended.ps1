@@ -52,8 +52,8 @@ $NewTask='CoordinateEncoding'
 $Installed=Join-Path $Root 'Invoke-HEVCUnattended.ps1'
 $Launcher=Join-Path $Root 'LaunchHEVCUnattended.vbs'
 $Logs=Join-Path 'D:\Services\HEVC' 'Logs\Unattended'
-$ExpectedWorker='18F1ED29057491621FDB3DE6F5B27DC4B25D9A521474CF29AC400E904F1B4207'
-$ExpectedCommit='5DF2253D0C07C7E02EC5FF9A4430B7C4E0F8638D22DFB25576D8DBA7B7D014C4'
+$ExpectedWorker='F2E43007C927CE852D087F544EB8629337EF17539328F07B4C909839FA8DD396'
+$ExpectedCommit='ACB8D87D7029FE33DDCC9AE189E0F10261D5D4EA9A803C4B09FB0682A91DACF1'
 $SonarrBase='http://127.0.0.1:8989/api/v3'
 $SonarrConfig='D:\Docker\Volumes\sonarr\config.xml'
 $script:LogFile=$null
@@ -691,6 +691,22 @@ function Test-MaintenanceDrain {
 function Assert-MaintenanceBoundary {
     if (Test-MaintenanceDrain) { throw 'MEDIA_MAINTENANCE_DRAIN_REQUESTED' }
 }
+function Invoke-MemberExpiry {
+    $members=Join-Path (Split-Path -Parent $RollbackRoot) 'Members'
+    if(!(Test-Path -LiteralPath $members)){return}
+    RP-Safe $members (Split-Path -Parent $RollbackRoot)
+    foreach($file in Get-ChildItem -LiteralPath $members -Filter Commit.json -Recurse -File -ErrorAction Stop){
+        Assert-MaintenanceBoundary
+        RP-Safe $file.FullName $members
+        $key=[IO.Path]::GetRelativePath($members,$file.DirectoryName).Replace('\','/')
+        Assert ($key -cmatch '\A[0-9a-f]{40}/(0|[1-9][0-9]*)\z') 'Unexpected member receipt directory'
+        $receipt=RP-Json $file.FullName
+        if(!(Test-MemberExpiry $receipt ([datetimeoffset]::UtcNow))){continue}
+        Assert ($receipt.Member.MemberKey -eq $key) 'Wrong member rollback identity'
+        $null=Invoke-Child $Commit @('-Mode','RetireMember','-MemberKey',$key,'-AllowCommit')
+        Log "Member rollback retirement checked for $key"
+    }
+}
 function Invoke-PostCommitCleanup {
     Assert-MaintenanceBoundary
     Assert $script:Held 'Controller lock required at cleanup boundary'
@@ -952,6 +968,7 @@ try {
     Assert-MaintenanceBoundary
     Recover-BStarted
     Reconcile-BLegacyOne
+    if($Mode -eq 'RunOnce'){Invoke-MemberExpiry}
     $null=Sweep-Staging $true $true
     Invoke-PostCommitCleanup
     if ($Mode -eq 'CommitReady') {Log 'COMMIT READY COMPLETE: no new encoding';return}

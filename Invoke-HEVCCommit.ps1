@@ -11,27 +11,27 @@ Component: HEVC
 Maintainer: HomeLab
 Execution: Operator invocation
 Trigger: Operator invocation
-Parameters: [ValidateSet('Preview','Commit','VerifyMember','SelfTest','Install')][string]$Mode='Preview', [int]$EpisodeFileId=0, [switch]$AllowCommit
-    MemberKey defaults to unset. Use a hash/index instead of EpisodeFileId for a staged member. VerifyMember is read-only unless AllowCommit is set.
+Parameters: [ValidateSet('Preview','Commit','VerifyMember','RetireMember','SelfTest','Install')][string]$Mode='Preview', [int]$EpisodeFileId=0, [switch]$AllowCommit
+    MemberKey defaults to unset. Use a hash/index instead of EpisodeFileId for a staged member. VerifyMember and RetireMember are read-only unless AllowCommit is set.
 Dependencies: PowerShell 7, Sonarr, ffprobe. Member commits also use Radarr, Get-MediaQueue.ps1 and Export-HEVCRemux.ps1.
 Permissions: HEVC operator with access to the configured media and worker paths
 Inputs: Verify the original and encoded files before changing the library.
 Outputs: Commit a validated episode replacement.
 Logging: Calling process output and errors
 ExitCodes: 0 on success, nonzero on failure. A maintenance deferral may return without processing.
-SideEffects: Commit may replace media and record rollback data. Authorized member commits and verification can request an ARR rescan. Authorized verification clears proven staging copies and retains evidence under rollback.
+SideEffects: Commit may replace media and record rollback data. Authorized member commits and verification can request an ARR rescan. Authorized verification clears proven staging copies and retains evidence under rollback. Authorized retirement removes the verified rollback link after 72 hours.
 Recovery: Use the matching rollback record and original media.
 #>
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Preview','Commit','VerifyMember','SelfTest','Install')][string]$Mode='Preview',
+    [ValidateSet('Preview','Commit','VerifyMember','RetireMember','SelfTest','Install')][string]$Mode='Preview',
     [int]$EpisodeFileId=0,
     [ValidatePattern('\A[0-9a-fA-F]{40}/(0|[1-9][0-9]*)\z')][string]$MemberKey,
     [switch]$AllowCommit
 )
 $ErrorActionPreference='Stop'
-if($MemberKey -and ($EpisodeFileId -ne 0 -or $Mode -notin 'Preview','Commit','VerifyMember')){throw 'MemberKey requires Preview, Commit or VerifyMember without EpisodeFileId'}
+if($MemberKey -and ($EpisodeFileId -ne 0 -or $Mode -notin 'Preview','Commit','VerifyMember','RetireMember')){throw 'MemberKey requires a member mode without EpisodeFileId'}
 $ProgressPreference='SilentlyContinue'
 $StageRoot='F:\Media\HEVC\Staging'
 $RollbackRoot='F:\Media\HEVC\Rollback\Automated-HEVC'
@@ -40,8 +40,8 @@ $SonarrConfig='D:\Docker\Volumes\sonarr\config.xml'
 $Root='D:\Services\HEVC\Workers'
 . (Join-Path $PSScriptRoot 'HEVCRollbackPolicy.ps1')
 
-if($Mode -eq 'VerifyMember' -and !$MemberKey){throw 'VerifyMember requires MemberKey'}
-if($Mode -in @('Preview','Commit','VerifyMember')) {
+if($Mode -in 'VerifyMember','RetireMember' -and !$MemberKey){throw 'Member verification or retirement requires MemberKey'}
+if($Mode -in @('Preview','Commit','VerifyMember','RetireMember')) {
     $containmentModule=Join-Path $Root 'Set-HEVCProcessContainment.ps1'
     if(-not (Test-Path -LiteralPath $containmentModule -PathType Leaf)){throw 'HEVC process-containment module missing. Refusing to launch ffprobe.'}
     . $containmentModule
@@ -245,13 +245,14 @@ function Read-MemberGroup([string]$TorrentHash) {
 
 function Assert-MemberGroup($Manifest,$Current,[string]$Key) {
     $fields='MemberKey','Hash','Index','Category','ArrOwnerId','ArrFileId','SeerrExternalId','Library','Download',
-        'Bytes','MemberAction','VideoCodec','ExcludedTracks','QBitState','TorrentDecision','LinkCount','OwnershipHold'
+        'Bytes','MemberAction','VideoCodec','ExcludedTracks','QBitState','TorrentDecision','OwnershipHold'
     Assert ($Manifest.Status -ceq 'STAGED_ONLY' -and $Manifest.Member.MemberKey -eq $Key) 'Wrong member stage or state'
     Assert ($Current.Count -gt 0 -and $Current.Count -eq $Manifest.Group.Count) 'Torrent membership changed'
     Assert (!(Compare-Object $Manifest.Group $Current -Property $fields -CaseSensitive)) 'Media group changed after staging'
     foreach ($item in $Current) {
         Assert ($item.TorrentDecision -eq 'Inspect codecs' -and $item.QBitState -eq 'stoppedUP' -and
-            $item.LinkCount -eq '2' -and !$item.OwnershipHold -and $item.Category -in 'radarr','sonarr' -and
+            ($item.LinkCount -eq '2' -or ($item.MemberAction -eq 'Verified' -and $item.LinkCount -eq '1')) -and
+            !$item.OwnershipHold -and $item.Category -in 'radarr','sonarr' -and
             [long]$item.ArrFileId -gt 0 -and [long]$item.ArrOwnerId -gt 0 -and [long]$item.SeerrExternalId -gt 0) 'Group requires review'
     }
     $selected=@($Current | Where-Object MemberKey -eq $Key)
@@ -480,6 +481,10 @@ function Confirm-MemberLibrary([string]$Key) {
     }
     $receiptHash=Hash $path
     $receipt=RP-Json $path
+    if($Mode -eq 'RetireMember'){
+        Assert (Test-MemberExpiry $receipt ([datetimeoffset]::UtcNow)) 'Member rollback is not due'
+        Assert ($stagePath -ieq (Join-Path $rollback "$relative\Stage\Member.json")) 'Staging not yet released'
+    }
     $stage=RP-Json $stagePath
     Assert ($receipt.Status -in 'AWAITING_LIBRARY_VERIFICATION','LIBRARY_VERIFIED') 'Member transaction requires review'
     Assert ($receipt.StageSHA256 -eq (Hash $stagePath) -and $stage.Status -ceq 'STAGED_ONLY' -and
@@ -492,7 +497,7 @@ function Confirm-MemberLibrary([string]$Key) {
     $matched=@($current | Where-Object MemberKey -eq $Key)
     Assert ($matched.Count -eq 1) 'Member absent or ambiguous'
     $row=$matched[0]
-    if($AllowCommit.IsPresent -and $receipt.Status -eq 'AWAITING_LIBRARY_VERIFICATION' -and
+    if($Mode -eq 'VerifyMember' -and $AllowCommit.IsPresent -and $receipt.Status -eq 'AWAITING_LIBRARY_VERIFICATION' -and
         $row.LibraryCheck -eq 'ARR file size mismatch' -and !$receipt.PSObject.Properties['Rescan']){
         RP-Safe $row.Library 'F:\Media'
         Assert ((Hash $row.Library) -eq $receipt.OutputHash) 'Changed output before deferred rescan'
@@ -508,13 +513,17 @@ function Confirm-MemberLibrary([string]$Key) {
     RP-Safe $library 'F:\Media'
     RP-Safe $torrent 'F:\Media'
     $links=@(Hardlinks $torrent)
-    Assert ($links.Count -eq 2 -and $links -contains $torrent) 'Unexpected torrent hard links'
-    if($receipt.Action -eq 'Keep original'){
-        Assert ($row.Evidence -eq 'Current hard link' -and $links -contains $library -and !$receipt.Backup) 'Original link missing'
+    if($receipt.PSObject.Properties['Retirement']){
+        Assert ($receipt.Retirement.State -eq 'CONFIRMED' -and $receipt.Retirement.ConfirmedUtc -and
+            $receipt.Action -in 'Use encode','Use remux' -and $row.MemberProgress -eq 'Verified' -and
+            $row.Evidence -eq 'Distinct copy' -and $links.Count -eq 1 -and $links -contains $torrent -and
+            @(Hardlinks $library).Count -eq 1 -and !(Test-Path -LiteralPath $receipt.Backup)) 'Invalid rollback retirement'
+    }elseif($receipt.Action -eq 'Keep original'){
+        Assert ($links.Count -eq 2 -and $links -contains $torrent -and $row.Evidence -eq 'Current hard link' -and $links -contains $library -and !$receipt.Backup) 'Original link missing'
     }else{
         $backup=Join-Path $rollback "$relative\Original.mkv"
         RP-Safe $backup $rollback
-        Assert ($row.Evidence -eq 'Distinct copy' -and $backup -ieq $receipt.Backup -and $links -contains $backup -and
+        Assert ($links.Count -eq 2 -and $links -contains $torrent -and $row.Evidence -eq 'Distinct copy' -and $backup -ieq $receipt.Backup -and $links -contains $backup -and
             @(Hardlinks $library).Count -eq 1) 'Replacement or rollback link mismatch'
     }
     Assert ((Hash $torrent) -eq $receipt.OriginalHash -and (Hash $library) -eq $receipt.OutputHash) 'Pending member content changed'
@@ -537,6 +546,24 @@ function Confirm-MemberLibrary([string]$Key) {
             OutputBytes=$output.Length;OutputTicks=$output.LastWriteTimeUtc.Ticks
         }
         WriteReceipt $path $receipt
+    }
+    if($Mode -eq 'RetireMember'){
+        Assert ($row.MemberProgress -eq 'Verified' -and $row.TorrentDecision -in 'Inspect codecs','Verified group') 'Member group not ready for retirement'
+        if(!$AllowCommit.IsPresent){Write-Host "Rollback eligible: $Key";return}
+        Assert (!(Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) 'Maintenance requested'
+        Assert ((Hash $path) -eq $receiptHash -and (Hash $stagePath) -eq $receipt.StageSHA256) 'Member receipt changed before retirement'
+        $links=@(Hardlinks $torrent)
+        Assert ($links.Count -eq 2 -and $links -contains $torrent -and $links -contains $backup) 'Original link pair changed'
+        $retirement=[ordered]@{State='PREPARED';TimeUtc=[datetime]::UtcNow.ToString('o')}
+        $receipt | Add-Member -NotePropertyName Retirement -NotePropertyValue $retirement
+        WriteReceipt $path $receipt
+        [IO.File]::Delete($backup)
+        Assert (!(Test-Path -LiteralPath $backup) -and (Hash $torrent) -eq $receipt.OriginalHash) 'Rollback retirement requires review'
+        $retirement.State='CONFIRMED'
+        $retirement.ConfirmedUtc=[datetime]::UtcNow.ToString('o')
+        WriteReceipt $path $receipt
+        Write-Host "Rollback link retired for $Key. Torrent payload retained."
+        return
     }
     if($AllowCommit.IsPresent){Complete-MemberStage $receipt $stage $stagePath $path}
     Write-Host "Library checks passed for $Key. Receipt state: $($receipt.Status). Torrent retained."
@@ -564,6 +591,11 @@ function SelfTest {
         try {[void](ReplaceTransaction $lib $encoded $backup $origHash $encHash $torrent $reject $incoming)}
         catch {if($_.Exception.Message -ne 'Replacement destination is already occupied'){throw};$blocked=$true}
         Assert ($blocked -and (Hash $reject) -eq $encHash -and (Hash $lib) -eq $origHash) 'SelfTest: rollback evidence was overwritten'
+        $now=[datetimeoffset]::UtcNow
+        $due=[pscustomobject]@{Status='LIBRARY_VERIFIED';Action='Use remux';Backup=$backup;TimeUtc=$now.AddDays(-4);LibraryVerifiedUtc=$now.AddHours(-72)}
+        Assert (!(Test-MemberExpiry $due ($now.AddSeconds(-1))) -and (Test-MemberExpiry $due $now)) 'SelfTest: incorrect rollback boundary'
+        $due | Add-Member -NotePropertyName Retirement -NotePropertyValue @{State='PREPARED'}
+        Assert (!(Test-MemberExpiry $due $now)) 'SelfTest: interrupted retirement must be held'
         $member=[pscustomobject]@{MemberKey=('a'*40+'/0');Category='radarr';ArrOwnerId='1';ArrFileId='2';SeerrExternalId='3'
             TorrentDecision='Inspect codecs';QBitState='stoppedUP';LinkCount='2';OwnershipHold=''}
         $stage=[pscustomobject]@{Status='STAGED_ONLY';Group=@($member);Member=$member}
@@ -604,7 +636,7 @@ try {
     foreach($cmd in @('ffprobe','fsutil')) {Assert ($null -ne (Get-Command $cmd -ErrorAction SilentlyContinue)) "Missing $cmd"}
     Assert ($mutex.WaitOne(0)) 'HEVC worker or commit already active'
     $held=$true
-    if($Mode -eq 'VerifyMember'){Confirm-MemberLibrary $MemberKey;return}
+    if($Mode -in 'VerifyMember','RetireMember'){Confirm-MemberLibrary $MemberKey;return}
     if($MemberKey){Invoke-MemberCommit $MemberKey;return}
     $ctx=Preflight $EpisodeFileId
     RP-CheckExpiry $ctx.Manifest

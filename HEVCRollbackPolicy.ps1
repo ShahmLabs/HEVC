@@ -114,6 +114,13 @@ function RP-AssertAvailable([int]$tvdb) {
     RP-Require ($LASTEXITCODE -eq 0 -and $result -ceq 'available') 'Seerr has not confirmed series availability'
 }
 
+function Test-MemberExpiry($Receipt,[datetimeoffset]$Now) {
+    if($Receipt.Status -ne 'LIBRARY_VERIFIED' -or $Receipt.Action -notin 'Use encode','Use remux' -or
+        $Receipt.PSObject.Properties['Retirement'] -or !$Receipt.Backup -or !$Receipt.LibraryVerifiedUtc -or !$Receipt.TimeUtc){return $false}
+    $verified=[datetimeoffset]$Receipt.LibraryVerifiedUtc
+    return ($verified -ge [datetimeoffset]$Receipt.TimeUtc -and $verified -le $Now.AddHours(-72))
+}
+
 function RP-Expired($Receipt,[datetimeoffset]$Now) {
     if($Receipt.Status -ne 'COMMITTED' -or !$Receipt.SonarrVerifiedUtc -or !$Receipt.TimeUtc){return $false}
     $verified=[datetimeoffset]$Receipt.SonarrVerifiedUtc
