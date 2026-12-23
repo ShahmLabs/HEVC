@@ -13,6 +13,7 @@ Execution: Scheduled
 Trigger: \HomeLab\Media\HEVC\ValidateEncoding
 Parameters: [ValidateSet('Preview','Configure','Install','RunOnce','Status','History')]
     [string]$Mode = 'Preview'
+    NextMember defaults to off and selects one eligible member within disk and rollback limits.
     MemberKey defaults to unset. Pass a torrent hash/index with Preview or RunOnce to stage a single member.
 Dependencies: PowerShell 7, Sonarr, qBittorrent, FFmpeg. Member mode also uses Get-MediaQueue.ps1, MediaQueue.py, Radarr, Seerr, HEVCRollbackPolicy.ps1 and Export-HEVCRemux.ps1.
 Permissions: HEVC operator with access to the configured media and worker paths
@@ -28,9 +29,11 @@ Recovery: Keep the source intact and repeat validation after resolving errors.
 param(
     [ValidateSet('Preview','Configure','Install','RunOnce','Status','History')]
     [string]$Mode = 'Preview',
-    [ValidatePattern('\A[0-9a-fA-F]{40}/(0|[1-9][0-9]*)\z')][string]$MemberKey
+    [ValidatePattern('\A[0-9a-fA-F]{40}/(0|[1-9][0-9]*)\z')][string]$MemberKey,
+    [switch]$NextMember
 )
-if ($MemberKey -and $Mode -notin 'Preview','RunOnce') {throw 'MemberKey requires Preview or RunOnce'}
+if ($NextMember -and $MemberKey) {throw 'Choose NextMember or MemberKey'}
+if (($NextMember -or $MemberKey) -and $Mode -notin 'Preview','RunOnce') {throw 'Member staging requires Preview or RunOnce'}
 # MEDIA-MAINTENANCE-DRAIN-V1: legacy and direct worker admission gate.
 if ($Mode -eq 'RunOnce' -and (Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) {
     Write-Host 'DEFERRED: maintenance drain requested, no new encoding started.'
@@ -487,9 +490,43 @@ function Invoke-ValidatedEncode($Candidate,$SourceHash,$working,$status) {
     $status.EncodedSHA256 = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
 }
 
-function Get-MemberGroup([string]$Key) {
-    $rows = @(& (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -InspectStreams | ConvertFrom-Csv |
-        Where-Object Hash -eq ($Key.Split('/')[0]))
+function Select-NextMember($Inventory,[long]$FreeBytes,[long]$RollbackBytes,$History) {
+    $members = Join-Path $StageRoot 'Members'
+    if ((Test-Path -LiteralPath $members) -and (Get-ChildItem -LiteralPath $members -Force | Select-Object -First 1)) {
+        Write-Host 'DEFERRED: member staging is occupied. Reconcile the pending transaction before another selection.'
+        return
+    }
+    $priority = @{'Encode candidate'=0;'Remux candidate'=1;'Keep original'=2}
+    $choices = foreach ($group in $Inventory | Group-Object Hash) {
+        $blocked = $false
+        foreach ($item in $group.Group) {
+            if ($item.TorrentDecision -ne 'Inspect codecs' -or !$priority.ContainsKey($item.MemberAction) -or
+                $item.QBitState -ne 'stoppedUP' -or $item.OwnershipHold -or $item.LinkCount -ne '2') {
+                $blocked = $true
+                break
+            }
+            if ($item.Category -eq 'sonarr' -and ((Test-Path -LiteralPath (Join-Path $StageRoot $item.ArrFileId)) -or
+                $History.Values.Source -contains $item.Library)) {
+                $blocked = $true
+                break
+            }
+        }
+        if ($blocked) {continue}
+        foreach ($item in $group.Group) {
+            $bytes = [long]$item.Bytes
+            if ($bytes -le 0 -or $FreeBytes -le (2 * $bytes + 2GB)) {continue}
+            if ($item.MemberAction -ne 'Keep original' -and ($RollbackBytes + 2 * $bytes + 1MB) -gt 15GB) {continue}
+            $item
+        }
+    }
+    $choices | Sort-Object {$priority[$_.MemberAction]}, {[long]$_.Bytes}, MemberKey | Select-Object -First 1
+}
+
+function Get-MemberGroup([string]$Key,$Inventory) {
+    if ($null -eq $Inventory) {
+        $Inventory = @(& (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -InspectStreams | ConvertFrom-Csv)
+    }
+    $rows = @($Inventory | Where-Object Hash -eq ($Key.Split('/')[0]))
     Require (@($rows | Where-Object MemberKey -eq $Key).Count -eq 1) 'Member missing or ambiguous'
     foreach ($row in $rows) {
         Require ($row.TorrentDecision -eq 'Inspect codecs' -and $row.QBitState -eq 'stoppedUP' -and
@@ -500,8 +537,16 @@ function Get-MemberGroup([string]$Key) {
     $rows | Sort-Object { [int]$_.Index }
 }
 
-function Invoke-MemberStage([string]$Key,[switch]$PreviewOnly) {
-    $group = @(Get-MemberGroup $Key)
+function Invoke-MemberStage([string]$Key,[switch]$PreviewOnly,[switch]$SelectNext) {
+    . (Join-Path $PSScriptRoot 'HEVCRollbackPolicy.ps1')
+    $inventory = $null
+    if ($SelectNext) {
+        $inventory = @(& (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -InspectStreams | ConvertFrom-Csv)
+        $choice = Select-NextMember $inventory (Get-PSDrive F).Free (RP-Bytes) (Read-ProcessingHistory)
+        if (!$choice) {Write-Host 'No member selected within the current safety limits.';return}
+        $Key = $choice.MemberKey
+    }
+    $group = @(Get-MemberGroup $Key $inventory)
     $row = $group | Where-Object MemberKey -eq $Key
     $work = Join-Path $StageRoot "Members\$($row.Hash)\$($row.Index)"
     if ($PreviewOnly) {
@@ -509,7 +554,6 @@ function Invoke-MemberStage([string]$Key,[switch]$PreviewOnly) {
             @{n='GroupSize';e={$group.Count}},@{n='Stage';e={$work}},@{n='Exists';e={Test-Path -LiteralPath $work}}
         return
     }
-    . (Join-Path $PSScriptRoot 'HEVCRollbackPolicy.ps1')
     Require (!(Test-Path -LiteralPath $work)) 'Member already staged or interrupted. Review before retrying.'
     Require ((Get-PSDrive F).Free -gt (2 * [long]$row.Bytes + 2GB)) 'Insufficient member staging space'
     for ($dir=[IO.DirectoryInfo]$work; $dir; $dir=$dir.Parent) {
@@ -632,8 +676,8 @@ function Invoke-Run([switch]$PreviewOnly) {
         $acquired = $mutex.WaitOne(0)
         Require $acquired 'Another media HEVC worker is already running'
         foreach ($exe in @('ffmpeg','ffprobe','fsutil')) { Require ($null -ne (Get-Command $exe -ErrorAction SilentlyContinue)) "Missing $exe" }
-        if ($MemberKey) {
-            Invoke-MemberStage -Key $MemberKey -PreviewOnly:$PreviewOnly
+        if ($MemberKey -or $NextMember) {
+            Invoke-MemberStage -Key $MemberKey -PreviewOnly:$PreviewOnly -SelectNext:$NextMember
             return
         }
         Connect-Services
