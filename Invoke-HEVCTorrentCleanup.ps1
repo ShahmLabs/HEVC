@@ -13,13 +13,13 @@ Execution: Scheduled
 Trigger: \HomeLab\Media\HEVC\CleanTorrents
 Parameters: [ValidateSet('SelfTest','Preview','Apply','InstallTask','DisableTask')]
     [string]$Mode='Preview', [switch]$AuthorizeTorrentDeletion, [int]$BoundaryCoordinatorPid=0, [ValidateRange(1,365)][int]$MaximumAgeDays=14, [ValidateRange(1,2147483647)][int]$MaxDeletes=2147483647
-Dependencies: PowerShell 7, Sonarr, qBittorrent, FFmpeg, Docker, Seerr, HEVCRollbackPolicy.ps1 and HEVCStreamPolicy.ps1
+Dependencies: PowerShell 7, Sonarr, qBittorrent, FFmpeg, Docker, Seerr, HEVCRollbackPolicy.ps1, HEVCStreamPolicy.ps1 and Get-MediaQueue.ps1
 Permissions: HEVC operator with access to the configured media and worker paths
 Inputs: Check age, ratio and media evidence against the current qBittorrent queue.
 Outputs: Retain verified library files after successful compression or a verified savings or quality rejection.
 Logging: D:\Services\HEVC\Logs
 ExitCodes: 0 on success, nonzero on failure. A maintenance deferral may return without processing. 75 signals a deferred operation.
-SideEffects: Authorized apply archives a stopped entry and removes only its verified download link.
+SideEffects: Authorized apply archives a stopped entry and removes only its verified download links. Complete groups use a separate durable intent.
 Recovery: Use the transaction ledger to identify required restores.
 #>
 #requires -Version 7.0
@@ -601,6 +601,118 @@ function CheckCandidate([object]$M,[object[]]$Torrents,[object[]]$SonarrFiles,[h
     Assert-LibraryAvailability $id $r.Library
     return [pscustomobject]@{Id=$id;Hash=$torrentHash;OriginalSHA=$torrentFileHash;EncodedSHA=$libraryHash;Download=[string]$r.Torrent;Library=[string]$r.Library;AgeDays=$ageDays;Ratio=[math]::Round($ratio,3);Reason=$eligibilityReason;MiB=[math]::Round((Get-Item -LiteralPath ([string]$r.Torrent)).Length/1MB,2);Receipt=[string]$r.Backup;StageRetired=($stageAbsenceEvidence -in @('RETIREMENT_LEDGER_CONFIRMED','RETENTION_LOG_CONFIRMED'));StageAbsenceEvidence=$stageAbsenceEvidence}
 }
+function Get-ArchiveInventory {
+    & (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -CheckLibrary | ConvertFrom-Csv
+}
+
+function Assert-GroupSelection($Rows,[bool]$Protected) {
+    $key=$Rows[0].Hash
+    $info=@(ExpandApiRecords (GetQ "torrents/info?hashes=$key"))
+    Require ($info.Count -eq 1 -and $info[0].hash -eq $key) 'Torrent missing or ambiguous'
+    $t=$info[0]
+    Require (!$t.auto_tmm -and !$t.force_start -and $t.state -eq 'stoppedUP') 'Torrent is not stopped and manually managed'
+    if($Protected){
+        Require ($t.category -ceq '' -and ($t.tags -split ',\s*') -contains 'HEVCArchived') 'Archive protection missing'
+    }else{
+        $age=[datetimeoffset]::UtcNow.ToUnixTimeSeconds()-[long]$t.added_on
+        Require ($t.category -ceq $Rows[0].Category -and ($t.tags -split ',\s*') -notcontains 'HEVCArchived' -and
+            $t.amount_left -eq 0 -and $t.progress -eq 1 -and $t.added_on -gt 0 -and $age -ge 0 -and
+            [double]::IsFinite([double]$t.ratio) -and $t.ratio -ge 0 -and
+            ($t.ratio -ge 2 -or $age -ge $MaximumAgeDays*86400)) 'Torrent sharing or ownership changed'
+    }
+    $members=@(ExpandApiRecords (GetQ "torrents/files?hash=$key"))
+    Require ($members.Count -eq $Rows.Count) 'Torrent member count changed'
+    foreach($row in $Rows){
+        $files=@($members | Where-Object index -eq ([int]$row.Index))
+        Require ($files.Count -eq 1 -and $files[0].size -eq [long]$row.Bytes) 'Torrent member mismatch'
+        $file=$files[0]
+        Require (Same (LocalPath ($t.save_path.TrimEnd('/')+'/'+$file.name)) $row.Download) 'Torrent payload path changed'
+        if($Protected){Require ($file.priority -eq 0) 'Torrent member remains selected'}
+        else{Require ($file.priority -gt 0 -and $file.progress -eq 1) 'Incomplete member'}
+    }
+}
+
+function Assert-GroupEvidence($Rows,[string]$Decision) {
+    Require ($Rows.Count -gt 0 -and $Rows[0].Hash -cmatch '^[a-f0-9]{40}$') 'Invalid torrent identity'
+    $keys=@{}
+    foreach($row in $Rows){
+        Require ($row.Hash -ceq $Rows[0].Hash -and $row.Category -ceq $Rows[0].Category -and
+            $row.Category -in 'sonarr','radarr' -and $row.Index -cmatch '^(0|[1-9][0-9]*)$' -and
+            $row.MemberKey -ceq "$($row.Hash)/$($row.Index)" -and !$keys.ContainsKey($row.MemberKey)) 'Duplicated or invalid member'
+        $keys[$row.MemberKey]=$true
+        Require ($row.TorrentDecision -ceq $Decision -and $row.MemberProgress -ceq 'Verified' -and !$row.OwnershipHold -and
+            $row.LibraryCheck -in 'Matched','Matched by series, numbering and title' -and $row.JellyfinId) 'Unverified archive member'
+        if($Decision -eq 'Verified group'){Require ($row.SharingComplete -eq '1') 'Sharing gate unavailable'}
+    }
+}
+
+function Invoke-GroupArchive($Rows) {
+    Require ($Mode -eq 'Apply' -and $AuthorizeTorrentDeletion.IsPresent -and $script:ControllerHeld) 'Group archive not authorized'
+    Assert-GroupEvidence $Rows 'Verified group'
+    $key=$Rows[0].Hash
+    $folder=Join-Path $MemberRoot $key
+    RP-Safe $folder $MemberRoot
+    $intent=Join-Path $folder 'ArchiveIntent.json'
+    $done=Join-Path $folder 'ArchiveConfirmed.json'
+    Require (!(Test-Path -LiteralPath $intent) -and !(Test-Path -LiteralPath $done) -and !(LedgerEvents).ContainsKey($key)) 'Archive already started'
+    $fields='MemberKey','Download','Library','Bytes','ArrOwnerId','ArrFileId','SeerrExternalId','Category','JellyfinId'
+    $proofs=@{}
+    foreach($row in $Rows){
+        $p=Join-Path $folder "$($row.Index)\Commit.json"
+        RP-Safe $p $folder
+        $receipt=RP-Json $p
+        Require ($receipt.Status -eq 'LIBRARY_VERIFIED' -and $receipt.Member.MemberKey -eq $row.MemberKey -and
+            $receipt.JellyfinId -eq $row.JellyfinId -and (Same $receipt.Member.Library $row.Library) -and
+            (Same $receipt.Member.Download $row.Download)) 'Receipt identity changed'
+        RP-Safe $row.Download (Join-Path 'F:\Media\Downloads\Complete' $row.Category)
+        RP-Safe $row.Library 'F:\Media'
+        Require (!(Same $row.Library $row.Download) -and (Hash $row.Library) -eq $receipt.OutputHash -and
+            (Hash $row.Download) -eq $receipt.OriginalHash) 'Archive content changed'
+        $proofs[$row.MemberKey]=@{LibraryHash=$receipt.OutputHash;File=Get-Item -LiteralPath $row.Download;Library=Get-Item -LiteralPath $row.Library}
+    }
+    $fresh=@(Get-ArchiveInventory | Where-Object Hash -eq $key)
+    Assert-GroupEvidence $fresh 'Verified group'
+    Require (!(Compare-Object $Rows $fresh -Property $fields -CaseSensitive)) 'Group changed before archival'
+    Assert-GroupSelection $Rows $false
+    $drain='D:\Services\HEVC\State\MaintenanceDrain.request.json'
+    Require (!(Test-Path -LiteralPath $drain)) 'Maintenance requested'
+    $record=[ordered]@{Hash=$key;Category=$Rows[0].Category;Indices=@($Rows|ForEach-Object {[int]$_.Index});TimeUtc=[datetime]::UtcNow.ToString('o')}
+    $bytes=[Text.Encoding]::UTF8.GetBytes(($record | ConvertTo-Json -Compress))
+    $stream=[IO.FileStream]::new($intent,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None,4096,[IO.FileOptions]::WriteThrough)
+    try{$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
+    PostQ 'torrents/addTags' @{hashes=$key;tags='HEVCArchived'}
+    PostQ 'torrents/setCategory' @{hashes=$key;category=''}
+    foreach($row in $Rows){PostQ 'torrents/filePrio' @{hash=$key;id=$row.Index;priority='0'}}
+    for($attempt=0;$attempt -lt 10;$attempt++){
+        try{Assert-GroupSelection $Rows $true;break}
+        catch{if($attempt -eq 9){throw};Start-Sleep -Milliseconds 300}
+    }
+    $protected=@(Get-ArchiveInventory | Where-Object Hash -eq $key)
+    Assert-GroupEvidence $protected 'Archive protected'
+    Require (!(Compare-Object $Rows $protected -Property $fields -CaseSensitive)) 'Group changed after protection'
+    foreach($row in $Rows){
+        Assert-GroupSelection $Rows $true
+        $proof=$proofs[$row.MemberKey]
+        foreach($old in $proof.File,$proof.Library){
+            RP-Safe $old.FullName 'F:\Media'
+            $now=Get-Item -LiteralPath $old.FullName -Force
+            Require ($now.Length -eq $old.Length -and $now.LastWriteTimeUtc -eq $old.LastWriteTimeUtc) 'File changed during archival'
+        }
+        Require (!(Test-Path -LiteralPath $drain)) 'Maintenance requested, reconcile group intent'
+        Remove-Item -LiteralPath $row.Download -ErrorAction Stop
+        Require (!(Test-Path -LiteralPath $row.Download)) 'Member still present'
+    }
+    $after=@(Get-ArchiveInventory | Where-Object Hash -eq $key)
+    Assert-GroupEvidence $after 'Archive Intent'
+    Require (!(Compare-Object $Rows $after -Property $fields -CaseSensitive)) 'Archive postcheck failed'
+    foreach($row in $Rows){
+        Require ((Hash $row.Library) -eq $proofs[$row.MemberKey].LibraryHash) 'Library changed during archival'
+    }
+    Assert-GroupSelection $Rows $true
+    [IO.File]::Move($intent,$done)
+    Log "CONFIRMED group=$key members=$($Rows.Count). Stopped torrent entry retained."
+}
+
 function AcquireLock {
     $script:Mutex=[Threading.Mutex]::new($false,'Local\MediaHEVCTorrentCleanup')
     try {$script:Held=$script:Mutex.WaitOne(0)}catch [Threading.AbandonedMutexException] {$script:Held=$true}
@@ -639,6 +751,20 @@ function SelfTest {
     Require (Test-HEVCRejection $reject) 'Verified quality rejection ignored'
     $reject.VMAF=95.0
     Require (!(Test-HEVCRejection $reject)) 'Accepted conflicting quality evidence'
+    $testHash='a'*40
+    $pack=@(foreach($i in 2,7){
+        [pscustomobject]@{Hash=$testHash;Index=[string]$i;MemberKey="$testHash/$i";Category='sonarr'
+            TorrentDecision='Verified group';MemberProgress='Verified';OwnershipHold=''
+            LibraryCheck='Matched';JellyfinId="item$i";SharingComplete='1'}
+    })
+    Assert-GroupEvidence $pack 'Verified group'
+    $pack[1].MemberProgress='Review'
+    $heldGroup=$false
+    try{Assert-GroupEvidence $pack 'Verified group'}catch{if($_.Exception.Message -ne 'Unverified archive member'){throw};$heldGroup=$true}
+    Require $heldGroup 'Incomplete archive group accepted'
+    $heldGroup=$false
+    try{Assert-GroupEvidence @($pack[0],$pack[0]) 'Verified group'}catch{if($_.Exception.Message -ne 'Duplicated or invalid member'){throw};$heldGroup=$true}
+    Require $heldGroup 'Duplicate member accepted'
     Require ($MaximumAgeDays -eq 14) 'Default calendar-age policy is not 14 days'
     Require ($MaxDeletes -eq 2147483647) 'Default deletion capacity is not unlimited'
     Require ((14*86400) -eq 1209600) 'Age threshold calculation failed'
@@ -740,10 +866,24 @@ try {
                 Log ('SKIP ID={0}: ratio={1:N3}, age={2:N2}d; requires ratio >=2 OR age >={3}d' -f $m.EpisodeFileId,$ratio,$age,$MaximumAgeDays)
                 continue
             }
+            if(Test-Path -LiteralPath (Join-Path (Split-Path -Parent $Rollbacks) "Members\$torrentHash")){continue}
             $candidate=CheckCandidate $m $torrents $sonarrFiles $historyStates $ledgerStates $stageRetirementStates
             $candidates+= $candidate
             Log "ELIGIBLE ID=$($candidate.Id) ageDays=$($candidate.AgeDays) ratio=$($candidate.Ratio) reason=$($candidate.Reason) stageEvidence=$($candidate.StageAbsenceEvidence) originalMiB=$($candidate.MiB) torrent=$($candidate.Hash)"
         } catch {Log "BLOCKED stage=$($folder.Name): $($_.Exception.Message)"}
+    }
+    $MemberRoot=Join-Path (Split-Path -Parent $Rollbacks) 'Members'
+    if(Test-Path -LiteralPath $MemberRoot -PathType Container){
+        RP-Safe $MemberRoot (Split-Path -Parent $Rollbacks)
+        $inventory=@(Get-ArchiveInventory)
+        foreach($group in $inventory | Group-Object Hash){
+            if($group.Group[0].TorrentDecision -ne 'Verified group'){continue}
+            $key=$group.Name
+            if($ledgerStates.ContainsKey($key) -or $candidates.Where({$_.Hash -eq $key}).Count){continue}
+            if(Test-Path -LiteralPath (Join-Path $MemberRoot "$key\ArchiveIntent.json")){Log "HOLD: unresolved archive intent $key";continue}
+            Assert-GroupEvidence $group.Group 'Verified group'
+            $candidates+=[pscustomobject]@{Hash=$key;Members=@($group.Group)}
+        }
     }
     $report=Join-Path $LogFolder ('Candidates-'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'-'+$PID+'.json')
     [IO.File]::WriteAllText($report,(ConvertTo-Json -InputObject @($candidates) -Depth 8),[Text.UTF8Encoding]::new($false))
@@ -753,6 +893,20 @@ try {
     foreach($candidate in $candidates | Select-Object -First $MaxDeletes) {
         if (Test-Path -LiteralPath (Join-Path 'D:\Services\HEVC' 'State\MaintenanceDrain.request.json')) {
             Log 'DRAINED: cleanup stopped between complete deletion transactions';return
+        }
+        if($candidate.PSObject.Properties['Members']){
+            $memberLock=[Threading.Mutex]::new($false,'Local\MediaHEVCValidationWorker')
+            $acquired=$false
+            try{
+                $acquired=$memberLock.WaitOne(0)
+                Require $acquired 'Member worker active, cleanup deferred'
+                Invoke-GroupArchive $candidate.Members
+                $processed++
+            }finally{
+                if($acquired){$memberLock.ReleaseMutex()}
+                $memberLock.Dispose()
+            }
+            continue
         }
         $id=[int]$candidate.Id;$hash=[string]$candidate.Hash
         # Recheck against fresh Sonarr and qBittorrent state immediately before deletion.

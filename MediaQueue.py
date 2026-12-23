@@ -203,12 +203,35 @@ def recorded_encode(info, size):
                 and result["SavingsPct"] == commit["SavingsPct"])
 
 
+def archive_state(torrent):
+    """Recover the original ARR category only for a locally recorded, disabled archive."""
+    if "HEVCArchived" not in [tag.strip() for tag in (torrent["tags"] or "").split(",")]:
+        return
+    if (torrent["category"] or torrent["state"] not in ("stoppedUP", "stoppedDL", "missingFiles")
+            or torrent["auto_tmm"] or torrent["force_start"] or any(m["priority"] != 0 for m in torrent["files"])):
+        return
+    directory = ROOT / "HEVC/Rollback/Members" / torrent["hash"].lower()
+    for state in ("Confirmed", "Intent"):
+        marker = directory / ("Archive" + state + ".json")
+        if not marker.exists():
+            continue
+        if marker.resolve(strict=True) != marker or marker.stat().st_nlink != 1:
+            return
+        doc = json.loads(marker.read_text(encoding="utf-8-sig"))
+        if (doc["Hash"] == torrent["hash"].lower() and doc["Category"] in ("sonarr", "radarr")
+                and sorted(doc["Indices"]) == sorted(m["index"] for m in torrent["files"])):
+            torrent["archive"] = state
+            torrent["category"] = doc["Category"]
+        return
+
+
 def disposition(t, member, path, dbs, seerr, ownership):
-    if "HEVCArchived" in [tag.strip() for tag in (t["tags"] or "").split(",")]:
+    if not t.get("archive") and "HEVCArchived" in [tag.strip() for tag in (t["tags"] or "").split(",")]:
         return "Archived" if member["priority"] == 0 and not path.exists() and not t["category"] and t["state"] in ("stoppedUP", "stoppedDL", "missingFiles") else "Check archive", ""
     if ownership[path] != 1:
         return "Shared torrent path", ""
-    if not present(path, member["size"]):
+    removed = t.get("archive") and not path.exists() and not path.is_symlink()
+    if not removed and not present(path, member["size"]):
         return "Missing or changed download", ""
     if path.suffix.lower() not in VIDEO:
         return "Extra file", ""
@@ -236,6 +259,8 @@ def disposition(t, member, path, dbs, seerr, ownership):
     if int(info["fileId"]) == file_id:
         if local(info["importedPath"]) != final:
             return "Current import path mismatch", str(final)
+        if removed:
+            return "Archived", str(final)
         if not path.samefile(final):
             return "Distinct copy", str(final)
         if path == final or path.stat().st_nlink != 2:
@@ -349,24 +374,34 @@ def member_progress(torrent, members, checks):
             if retired and (retired["State"] != "CONFIRMED" or not retired["ConfirmedUtc"]
                             or receipt["Action"] == "Keep original"):
                 continue
-            if source.stat().st_nlink != (1 if retired else 2):
+            archived = member["evidence"] == "Archived" and torrent.get("archive")
+            if archived:
+                if final.stat().st_nlink != 1:
+                    continue
+            elif source.stat().st_nlink != (1 if retired else 2):
                 continue
             if receipt["Action"] == "Keep original":
-                if (member["evidence"] != "Current hard link" or receipt["Backup"]
+                if ((not archived and member["evidence"] != "Current hard link") or receipt["Backup"]
                         or receipt["OriginalHash"] != receipt["OutputHash"]):
                     continue
             else:
                 backup = directory / "Original.mkv"
                 if (receipt["Action"] not in ("Use encode", "Use remux")
-                        or member["evidence"] != "Distinct copy" or final.stat().st_nlink != 1
+                        or (not archived and member["evidence"] != "Distinct copy") or final.stat().st_nlink != 1
                         or Path(receipt["Backup"]) != backup):
                     continue
                 if retired:
                     if backup.exists() or backup.is_symlink():
                         continue
+                elif archived:
+                    if backup.resolve(strict=True) != backup or backup.stat().st_nlink != 1:
+                        continue
+                    source = backup
                 elif backup.resolve(strict=True) != backup or not backup.samefile(source):
                     continue
             for file, field in ((source, "Source"), (final, "Output")):
+                if archived and field == "Source" and (retired or receipt["Action"] == "Keep original"):
+                    continue
                 stat = file.stat()
                 if (stat.st_size != receipt[field + "Bytes"]
                         or stat.st_mtime_ns // 100 + 621355968000000000 != receipt[field + "Ticks"]):
@@ -400,6 +435,8 @@ def main():
         if (digest in hashes or not indices or len(set(indices)) != len(indices)
                 or any(type(i) is not int or i < 0 for i in indices)):
             raise ValueError("Ambiguous torrent or member identifier")
+        if data.get("checkLibrary") and re.fullmatch("[a-f0-9]{40}", digest):
+            archive_state(t)
         hashes.add(digest)
         for member in t["files"]:
             if member["name"].startswith("/"):
@@ -447,7 +484,16 @@ def main():
         kinds = {m["evidence"] for m in t["files"]}
         remaining = [m["evidence"] for m, row in zip(t["files"], rows, strict=True)
                      if progress.get(row[0]) != "Verified"]
-        if kinds == {"Archived"}:
+        if t.get("archive"):
+            if remaining or any(row[-1] for row in rows):
+                decision = "Hold for archive review"
+            elif kinds == {"Archived"}:
+                decision = "Archive " + t["archive"]
+            elif t["archive"] == "Intent" and "Archived" not in kinds:
+                decision = "Archive protected"
+            else:
+                decision = "Hold for archive review"
+        elif kinds == {"Archived"}:
             decision = "Archived"
         elif not ready:
             decision = "Hold for sharing or selection"

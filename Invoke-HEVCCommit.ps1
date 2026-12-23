@@ -503,7 +503,14 @@ function Confirm-MemberLibrary([string]$Key) {
         Assert ((Hash $row.Library) -eq $receipt.OutputHash) 'Changed output before deferred rescan'
         Request-MemberScan $receipt $path $receiptHash
     }
+    $archived=$row.TorrentDecision -eq 'Archive Confirmed'
     foreach($entry in $current){
+        if($archived){
+            Assert ($entry.TorrentDecision -eq 'Archive Confirmed' -and $entry.Evidence -eq 'Archived' -and
+                $entry.MemberProgress -eq 'Verified' -and !$entry.OwnershipHold -and
+                $entry.QBitState -in 'stoppedUP','stoppedDL','missingFiles' -and !(Test-Path -LiteralPath $entry.Download)) 'Archive changed'
+            continue
+        }
         Assert ($entry.SharingComplete -eq '1' -and $entry.QBitState -eq 'stoppedUP' -and !$entry.OwnershipHold -and
             $entry.LibraryCheck -in 'Matched','Matched by series, numbering and title' -and $entry.JellyfinId -and
             $entry.Evidence -in 'Current hard link','Distinct copy') 'Sharing, import, Seerr or Jellyfin check pending'
@@ -511,27 +518,43 @@ function Confirm-MemberLibrary([string]$Key) {
     $library=$row.Library
     $torrent=$row.Download
     RP-Safe $library 'F:\Media'
-    RP-Safe $torrent 'F:\Media'
-    $links=@(Hardlinks $torrent)
-    if($receipt.PSObject.Properties['Retirement']){
-        Assert ($receipt.Retirement.State -eq 'CONFIRMED' -and $receipt.Retirement.ConfirmedUtc -and
-            $receipt.Action -in 'Use encode','Use remux' -and $row.MemberProgress -eq 'Verified' -and
-            $row.Evidence -eq 'Distinct copy' -and $links.Count -eq 1 -and $links -contains $torrent -and
-            @(Hardlinks $library).Count -eq 1 -and !(Test-Path -LiteralPath $receipt.Backup)) 'Invalid rollback retirement'
-    }elseif($receipt.Action -eq 'Keep original'){
-        Assert ($links.Count -eq 2 -and $links -contains $torrent -and $row.Evidence -eq 'Current hard link' -and $links -contains $library -and !$receipt.Backup) 'Original link missing'
+    $original=$torrent
+    if($archived){
+        Assert ($receipt.Status -eq 'LIBRARY_VERIFIED' -and @(Hardlinks $library).Count -eq 1) 'Archived replacement is not independent'
+        if($receipt.Action -eq 'Keep original'){
+            $original=$library
+        }elseif($receipt.PSObject.Properties['Retirement']){
+            Assert ($receipt.Retirement.State -eq 'CONFIRMED' -and !(Test-Path -LiteralPath $receipt.Backup)) 'Rollback retirement incomplete'
+            $original=$null
+        }else{
+            $backup=Join-Path $rollback "$relative\Original.mkv"
+            RP-Safe $backup $rollback
+            Assert ($receipt.Backup -ieq $backup -and @(Hardlinks $backup).Count -eq 1) 'Archived backup mismatch'
+            $original=$backup
+        }
     }else{
-        $backup=Join-Path $rollback "$relative\Original.mkv"
-        RP-Safe $backup $rollback
-        Assert ($links.Count -eq 2 -and $links -contains $torrent -and $row.Evidence -eq 'Distinct copy' -and $backup -ieq $receipt.Backup -and $links -contains $backup -and
-            @(Hardlinks $library).Count -eq 1) 'Replacement or rollback link mismatch'
+        RP-Safe $torrent 'F:\Media'
+        $links=@(Hardlinks $torrent)
+        if($receipt.PSObject.Properties['Retirement']){
+            Assert ($receipt.Retirement.State -eq 'CONFIRMED' -and $receipt.Retirement.ConfirmedUtc -and
+                $receipt.Action -in 'Use encode','Use remux' -and $row.MemberProgress -eq 'Verified' -and
+                $row.Evidence -eq 'Distinct copy' -and $links.Count -eq 1 -and $links -contains $torrent -and
+                @(Hardlinks $library).Count -eq 1 -and !(Test-Path -LiteralPath $receipt.Backup)) 'Invalid rollback retirement'
+        }elseif($receipt.Action -eq 'Keep original'){
+            Assert ($links.Count -eq 2 -and $links -contains $torrent -and $row.Evidence -eq 'Current hard link' -and $links -contains $library -and !$receipt.Backup) 'Original link missing'
+        }else{
+            $backup=Join-Path $rollback "$relative\Original.mkv"
+            RP-Safe $backup $rollback
+            Assert ($links.Count -eq 2 -and $links -contains $torrent -and $row.Evidence -eq 'Distinct copy' -and $backup -ieq $receipt.Backup -and $links -contains $backup -and
+                @(Hardlinks $library).Count -eq 1) 'Replacement or rollback link mismatch'
+        }
     }
-    Assert ((Hash $torrent) -eq $receipt.OriginalHash -and (Hash $library) -eq $receipt.OutputHash) 'Pending member content changed'
+    Assert ((!$original -or (Hash $original) -eq $receipt.OriginalHash) -and (Hash $library) -eq $receipt.OutputHash) 'Pending member content changed'
     $probe=Get-HEVCMediaProbe $library
     $videos=@($probe.streams | Where-Object {$_.codec_type -eq 'video' -and !$_.disposition.attached_pic})
     Assert ($videos.Count -eq 1 -and $videos[0].codec_name -eq $row.JellyfinCodec) 'Jellyfin codec mismatch'
     Assert (@(Get-HEVCStreams $probe).Count -eq $probe.streams.Count -and
-        @(Get-HEVCMissingTracks (Get-HEVCMediaProbe $torrent) $probe).Count -eq 0) 'Member language verification failed'
+        (!$original -or @(Get-HEVCMissingTracks (Get-HEVCMediaProbe $original) $probe).Count -eq 0)) 'Member language verification failed'
     if($receipt.Status -eq 'LIBRARY_VERIFIED'){
         Assert ($receipt.JellyfinId -eq $row.JellyfinId) 'Verified Jellyfin identity changed'
     }elseif($AllowCommit.IsPresent){
@@ -548,25 +571,30 @@ function Confirm-MemberLibrary([string]$Key) {
         WriteReceipt $path $receipt
     }
     if($Mode -eq 'RetireMember'){
-        Assert ($row.MemberProgress -eq 'Verified' -and $row.TorrentDecision -in 'Inspect codecs','Verified group') 'Member group not ready for retirement'
+        Assert ($row.MemberProgress -eq 'Verified' -and $row.TorrentDecision -in 'Inspect codecs','Verified group','Archive Confirmed') 'Member group not ready for retirement'
         if(!$AllowCommit.IsPresent){Write-Host "Rollback eligible: $Key";return}
         Assert (!(Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) 'Maintenance requested'
         Assert ((Hash $path) -eq $receiptHash -and (Hash $stagePath) -eq $receipt.StageSHA256) 'Member receipt changed before retirement'
-        $links=@(Hardlinks $torrent)
-        Assert ($links.Count -eq 2 -and $links -contains $torrent -and $links -contains $backup) 'Original link pair changed'
+        if($archived){
+            Assert (!(Test-Path -LiteralPath $torrent) -and @(Hardlinks $backup).Count -eq 1 -and
+                (Hash $library) -eq $receipt.OutputHash -and (Hash $backup) -eq $receipt.OriginalHash) 'Archived media changed'
+        }else{
+            $links=@(Hardlinks $torrent)
+            Assert ($links.Count -eq 2 -and $links -contains $torrent -and $links -contains $backup) 'Original link pair changed'
+        }
         $retirement=[ordered]@{State='PREPARED';TimeUtc=[datetime]::UtcNow.ToString('o')}
         $receipt | Add-Member -NotePropertyName Retirement -NotePropertyValue $retirement
         WriteReceipt $path $receipt
         [IO.File]::Delete($backup)
-        Assert (!(Test-Path -LiteralPath $backup) -and (Hash $torrent) -eq $receipt.OriginalHash) 'Rollback retirement requires review'
+        Assert (!(Test-Path -LiteralPath $backup) -and ($archived -or (Hash $torrent) -eq $receipt.OriginalHash) -and (Hash $library) -eq $receipt.OutputHash) 'Rollback retirement requires review'
         $retirement.State='CONFIRMED'
         $retirement.ConfirmedUtc=[datetime]::UtcNow.ToString('o')
         WriteReceipt $path $receipt
-        Write-Host "Rollback link retired for $Key. Torrent payload retained."
+        Write-Host "Rollback retired for $Key. Library verified."
         return
     }
     if($AllowCommit.IsPresent){Complete-MemberStage $receipt $stage $stagePath $path}
-    Write-Host "Library checks passed for $Key. Receipt state: $($receipt.Status). Torrent retained."
+    Write-Host "Library checks passed for $Key. Receipt state: $($receipt.Status)."
 }
 
 function SelfTest {
