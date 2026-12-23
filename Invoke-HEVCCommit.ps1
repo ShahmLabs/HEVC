@@ -161,7 +161,8 @@ function Preflight([int]$Id) {
     Assert (@($links | Where-Object { $_ -ieq $library }).Count -eq 1) 'Library hardlink missing'
     Assert (@($links | Where-Object { $_ -ieq $download }).Count -eq 1) 'Torrent hardlink missing'
     Assert ((Get-Item -LiteralPath $library).Length -gt (Get-Item -LiteralPath $encoded).Length) 'Encoded file not smaller'
-    $calc=100*(1-((Get-Item -LiteralPath $encoded).Length/[double](Get-Item -LiteralPath $library).Length))
+    $originalBytes=[decimal](Get-Item -LiteralPath $library).Length
+    $calc=100 * (($originalBytes - (Get-Item -LiteralPath $encoded).Length) / $originalBytes)
     Assert ($calc -ge 10) 'Actual savings less than 10%'
     StreamsMatch (Probe $library) (Probe $encoded)
     $sonarr=GetSonarr $Id

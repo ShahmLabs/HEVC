@@ -442,8 +442,8 @@ function Encode-One([object]$Candidate,[string]$SourceHash,[string]$HistoryKey) 
         Run-FFmpeg -Arguments $encodeArgs -Log (Join-Path $working 'Encode.log')
         Require (Test-Path -LiteralPath $target -PathType Leaf) 'Encoder produced no output file'
         $newBytes = (Get-Item -LiteralPath $target).Length
-        $savings = 1 - $newBytes / $Candidate.OriginalBytes
-        Require ($savings -ge 0.10) "Savings less than 10 percent: $([math]::Round($savings*100,2))%"
+        $savings = ([decimal]$Candidate.OriginalBytes - $newBytes) / $Candidate.OriginalBytes
+        Require ($savings -ge 0.10d) "Savings less than 10 percent: $([math]::Round($savings*100,2))%"
         $after = Probe-Media $target
         Check-Streams -Before $before -After $after
         $audioCheck = @('-hide_banner','-nostdin','-nostats','-v','error','-xerror','-i',$target,'-map','0:a','-f','null','NUL')
