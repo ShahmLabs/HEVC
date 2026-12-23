@@ -524,7 +524,7 @@ function Select-NextMember($Inventory,[long]$FreeBytes,[long]$RollbackBytes,$His
 
 function Get-MemberGroup([string]$Key,$Inventory) {
     if ($null -eq $Inventory) {
-        $Inventory = @(& (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -InspectStreams | ConvertFrom-Csv)
+        $Inventory = @(& (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -CheckLibrary -InspectStreams | ConvertFrom-Csv)
     }
     $rows = @($Inventory | Where-Object Hash -eq ($Key.Split('/')[0]))
     Require (@($rows | Where-Object MemberKey -eq $Key).Count -eq 1) 'Member missing or ambiguous'
@@ -541,7 +541,7 @@ function Invoke-MemberStage([string]$Key,[switch]$PreviewOnly,[switch]$SelectNex
     . (Join-Path $PSScriptRoot 'HEVCRollbackPolicy.ps1')
     $inventory = $null
     if ($SelectNext) {
-        $inventory = @(& (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -InspectStreams | ConvertFrom-Csv)
+        $inventory = @(& (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -CheckLibrary -InspectStreams | ConvertFrom-Csv)
         $choice = Select-NextMember $inventory (Get-PSDrive F).Free (RP-Bytes) (Read-ProcessingHistory)
         if (!$choice) {Write-Host 'No member selected within the current safety limits.';return}
         $Key = $choice.MemberKey

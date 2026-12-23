@@ -11,8 +11,8 @@ Component: HEVC
 Maintainer: HomeLab
 Execution: Operator invocation
 Trigger: Operator invocation
-Parameters: [ValidateSet('Preview','Commit','SelfTest','Install')][string]$Mode='Preview', [int]$EpisodeFileId=0, [switch]$AllowCommit
-    MemberKey defaults to unset. Use a hash/index instead of EpisodeFileId for a staged member.
+Parameters: [ValidateSet('Preview','Commit','VerifyMember','SelfTest','Install')][string]$Mode='Preview', [int]$EpisodeFileId=0, [switch]$AllowCommit
+    MemberKey defaults to unset. Use a hash/index instead of EpisodeFileId for a staged member. VerifyMember is read-only unless AllowCommit is set.
 Dependencies: PowerShell 7, Sonarr, ffprobe. Member commits also require Get-MediaQueue.ps1 and Export-HEVCRemux.ps1.
 Permissions: HEVC operator with access to the configured media and worker paths
 Inputs: Verify the original and encoded files before changing the library.
@@ -25,13 +25,13 @@ Recovery: Use the matching rollback record and original media.
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Preview','Commit','SelfTest','Install')][string]$Mode='Preview',
+    [ValidateSet('Preview','Commit','VerifyMember','SelfTest','Install')][string]$Mode='Preview',
     [int]$EpisodeFileId=0,
     [ValidatePattern('\A[0-9a-fA-F]{40}/(0|[1-9][0-9]*)\z')][string]$MemberKey,
     [switch]$AllowCommit
 )
 $ErrorActionPreference='Stop'
-if($MemberKey -and ($EpisodeFileId -ne 0 -or $Mode -notin 'Preview','Commit')){throw 'MemberKey requires Preview or Commit without EpisodeFileId'}
+if($MemberKey -and ($EpisodeFileId -ne 0 -or $Mode -notin 'Preview','Commit','VerifyMember')){throw 'MemberKey requires Preview, Commit or VerifyMember without EpisodeFileId'}
 $ProgressPreference='SilentlyContinue'
 $StageRoot='F:\Media\HEVC\Staging'
 $RollbackRoot='F:\Media\HEVC\Rollback\Automated-HEVC'
@@ -40,7 +40,8 @@ $SonarrConfig='D:\Docker\Volumes\sonarr\config.xml'
 $Root='D:\Services\HEVC\Workers'
 . (Join-Path $PSScriptRoot 'HEVCRollbackPolicy.ps1')
 
-if($Mode -in @('Preview','Commit')) {
+if($Mode -eq 'VerifyMember' -and !$MemberKey){throw 'VerifyMember requires MemberKey'}
+if($Mode -in @('Preview','Commit','VerifyMember')) {
     $containmentModule=Join-Path $Root 'Set-HEVCProcessContainment.ps1'
     if(-not (Test-Path -LiteralPath $containmentModule -PathType Leaf)){throw 'HEVC process-containment module missing. Refusing to launch ffprobe.'}
     . $containmentModule
@@ -238,7 +239,7 @@ function ReplaceTransaction([string]$Library,[string]$Encoded,[string]$Backup,[s
     }
 }
 function Read-MemberGroup([string]$TorrentHash) {
-    & (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -InspectStreams | ConvertFrom-Csv |
+    & (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -CheckLibrary -InspectStreams | ConvertFrom-Csv |
         Where-Object Hash -eq $TorrentHash | Sort-Object { [int]$_.Index }
 }
 
@@ -364,6 +365,65 @@ function Invoke-MemberCommit([string]$Key) {
     Write-Host "Member pending library verification. Torrent retained: $path"
 }
 
+function Confirm-MemberLibrary([string]$Key) {
+    $torrentHash,$index=$Key.ToLowerInvariant().Split('/')
+    $relative="Members\$torrentHash\$index"
+    $stagePath=Join-Path $StageRoot "$relative\Member.json"
+    $rollback=Join-Path (Split-Path -Parent $StageRoot) 'Rollback'
+    $path=Join-Path $rollback "$relative\Commit.json"
+    RP-Safe $stagePath $StageRoot
+    RP-Safe $path $rollback
+    $receiptHash=Hash $path
+    $receipt=RP-Json $path
+    $stage=RP-Json $stagePath
+    Assert ($receipt.Status -in 'AWAITING_LIBRARY_VERIFICATION','LIBRARY_VERIFIED') 'Member transaction requires review'
+    Assert ($receipt.StageSHA256 -eq (Hash $stagePath) -and $stage.Status -ceq 'STAGED_ONLY' -and
+        $stage.Member.MemberKey -eq $Key -and $receipt.Action -ceq $stage.Action -and
+        $receipt.OriginalHash -eq $stage.SourceSHA256 -and $receipt.OutputHash -eq $stage.OutputSHA256) 'Stage and receipt disagree'
+    $fields='MemberKey','Hash','Index','Category','ArrOwnerId','ArrFileId','SeerrExternalId','Download','Library','Bytes'
+    Assert (!(Compare-Object @($stage.Member) @($receipt.Member) -Property $fields -CaseSensitive)) 'Receipt identity mismatch'
+    $current=@(& (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -CheckLibrary | ConvertFrom-Csv | Where-Object Hash -eq $torrentHash)
+    Assert ($current.Count -eq $stage.Group.Count -and !(Compare-Object $current $stage.Group -Property $fields -CaseSensitive)) 'Torrent membership or ARR ownership changed'
+    foreach($entry in $current){
+        Assert ($entry.SharingComplete -eq '1' -and $entry.QBitState -eq 'stoppedUP' -and !$entry.OwnershipHold -and
+            $entry.LibraryCheck -in 'Matched','Matched by series, numbering and title' -and $entry.JellyfinId -and
+            $entry.Evidence -in 'Current hard link','Distinct copy') 'Sharing, import, Seerr or Jellyfin check pending'
+    }
+    $matched=@($current | Where-Object MemberKey -eq $Key)
+    Assert ($matched.Count -eq 1) 'Member absent or ambiguous'
+    $row=$matched[0]
+    $library=$row.Library
+    $torrent=$row.Download
+    RP-Safe $library 'F:\Media'
+    RP-Safe $torrent 'F:\Media'
+    $links=@(Hardlinks $torrent)
+    Assert ($links.Count -eq 2 -and $links -contains $torrent) 'Unexpected torrent hard links'
+    if($receipt.Action -eq 'Keep original'){
+        Assert ($row.Evidence -eq 'Current hard link' -and $links -contains $library -and !$receipt.Backup) 'Original link missing'
+    }else{
+        $backup=Join-Path $rollback "$relative\Original.mkv"
+        RP-Safe $backup $rollback
+        Assert ($row.Evidence -eq 'Distinct copy' -and $backup -ieq $receipt.Backup -and $links -contains $backup -and
+            @(Hardlinks $library).Count -eq 1) 'Replacement or rollback link mismatch'
+    }
+    Assert ((Hash $torrent) -eq $receipt.OriginalHash -and (Hash $library) -eq $receipt.OutputHash) 'Pending member content changed'
+    $probe=Get-HEVCMediaProbe $library
+    $videos=@($probe.streams | Where-Object {$_.codec_type -eq 'video' -and !$_.disposition.attached_pic})
+    Assert ($videos.Count -eq 1 -and $videos[0].codec_name -eq $row.JellyfinCodec) 'Jellyfin codec mismatch'
+    Assert (@(Get-HEVCStreams $probe).Count -eq $probe.streams.Count -and
+        @(Get-HEVCMissingTracks (Get-HEVCMediaProbe $torrent) $probe).Count -eq 0) 'Member language verification failed'
+    if($receipt.Status -eq 'LIBRARY_VERIFIED'){
+        Assert ($receipt.JellyfinId -eq $row.JellyfinId) 'Verified Jellyfin identity changed'
+    }elseif($AllowCommit.IsPresent){
+        Assert (!(Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) 'Maintenance requested'
+        Assert ((Hash $path) -eq $receiptHash -and (Hash $stagePath) -eq $receipt.StageSHA256) 'Transaction changed during verification'
+        $receipt.Status='LIBRARY_VERIFIED'
+        $receipt | Add-Member -NotePropertyMembers @{LibraryVerifiedUtc=[datetime]::UtcNow.ToString('o');JellyfinId=$row.JellyfinId;LibraryCheck=$row.LibraryCheck}
+        WriteReceipt $path $receipt
+    }
+    Write-Host "Library checks passed for $Key. Receipt state: $($receipt.Status). Torrent retained."
+}
+
 function SelfTest {
     $dir=Join-Path $env:TEMP ("hevc-step3-selftest-"+[guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
@@ -418,6 +478,7 @@ try {
     foreach($cmd in @('ffprobe','fsutil')) {Assert ($null -ne (Get-Command $cmd -ErrorAction SilentlyContinue)) "Missing $cmd"}
     Assert ($mutex.WaitOne(0)) 'HEVC worker or commit already active'
     $held=$true
+    if($Mode -eq 'VerifyMember'){Confirm-MemberLibrary $MemberKey;return}
     if($MemberKey){Invoke-MemberCommit $MemberKey;return}
     $ctx=Preflight $EpisodeFileId
     RP-CheckExpiry $ctx.Manifest

@@ -7,8 +7,8 @@ Description: Require unique import evidence, current library membership and matc
 Maintainer: HomeLab
 Execution: Manual child process
 Trigger: Get-MediaQueue.ps1
-Parameters: Optional verifyDuplicates input defaults to false and enables sequential SHA-256 comparisons.
-Dependencies: Python 3.13 standard library and local ARR databases
+Parameters: checkLibrary defaults to false and checks Jellyfin and Seerr records. Optional verifyDuplicates input defaults to false and enables sequential SHA-256 comparisons.
+Dependencies: Python 3.13 standard library and local ARR and Jellyfin databases
 Permissions: Read access to the ARR databases and media volume
 Inputs: UTF-8 JSON from the PowerShell collector on stdin
 Outputs: CSV with hash/index member keys, category-scoped ARR IDs and ownership holds. Never deletion instructions.
@@ -28,6 +28,7 @@ import sys
 import time
 from collections import Counter, defaultdict
 from contextlib import closing
+from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path, PurePosixPath
 
@@ -62,7 +63,73 @@ def available(media):
     return {key for key, values in states.items() if values == [5]}
 
 
-def library(app):
+def check_library(conn, final, identity, media):
+    app, owner, file_id, external, size, title_id, season, number, episode_id, episode_title = identity
+    movie = app == "radarr"
+    if not present(final, size):
+        return "ARR file size mismatch", "", ""
+    items = conn.execute("""SELECT Id, Type, SeriesId, ParentIndexNumber, IndexNumber, Size, DateModified, Name
+                            FROM BaseItems WHERE Path=? COLLATE NOCASE AND IsVirtualItem=0""",
+                         (str(final),)).fetchall()
+    if len(items) != 1:
+        return "Jellyfin item absent or ambiguous", "", ""
+    item, kind, series, jf_season, jf_number, jf_size, modified, name = items[0]
+    if jf_size != size or not modified or abs(datetime.fromisoformat(modified).replace(
+            tzinfo=timezone.utc).timestamp() - final.stat().st_mtime) > 0.001:
+        return "Jellyfin file metadata stale", item, ""
+    if not kind.endswith(".Movies.Movie" if movie else ".TV.Episode"):
+        return "Jellyfin type mismatch", item, ""
+    if not movie and (not series or not episode_id or (season, number) != (jf_season, jf_number)):
+        return "Jellyfin episode mismatch", item, ""
+    provider = "Tmdb" if movie else "Tvdb"
+    title = item if movie else series
+    result = "Matched"
+    expected_ids = [(title, external)] if movie else [(title, external), (item, episode_id)]
+    for key, expected in expected_ids:
+        ids = conn.execute("SELECT ProviderValue FROM BaseItemProviders WHERE ItemId=? AND ProviderId=?",
+                           (key, provider)).fetchall()
+        if not movie and key == item and not ids:
+            count, = conn.execute("""SELECT count(*) FROM BaseItems WHERE SeriesId=? AND ParentIndexNumber=?
+                                     AND IndexNumber=? AND Type=? AND IsVirtualItem=0""",
+                                  (series, season, number, kind)).fetchone()
+            if count != 1 or not episode_title or (name or "").casefold() != episode_title.casefold():
+                return "Jellyfin episode identity unresolved", item, ""
+            result = "Matched by series, numbering and title"
+            continue
+        if ids != [(str(expected),)]:
+            return "Jellyfin provider mismatch", item, ""
+    streams = conn.execute("""SELECT Codec FROM MediaStreamInfos
+                              WHERE ItemId=? AND StreamType=1 AND IsExternal=0""", (item,)).fetchall()
+    if len(streams) != 1 or not streams[0][0]:
+        return "Jellyfin video missing or ambiguous", item, ""
+    key = ("movie" if movie else "tv", external)
+    entries = media.get(key, [])
+    if len(entries) != 1 or entries[0]["status"] != 5:
+        return "Seerr unavailable or ambiguous", item, ""
+    entry = entries[0]
+    if (entry["externalServiceId"] != title_id
+            or (entry["jellyfinMediaId"] or "").replace("-", "").lower() != title.replace("-", "").lower()):
+        return "Seerr library link mismatch", item, ""
+    if entry["openRequests"] or (not movie and entry["seasons"].count(season) != 1):
+        return "Seerr request or season unresolved", item, ""
+    return result, item, streams[0][0]
+
+
+def library_checks(claims, identities, entries):
+    media = defaultdict(list)
+    for row in entries:
+        movie = row["mediaType"] == "movie"
+        media[row["mediaType"], row["tmdbId" if movie else "tvdbId"]].append(row)
+    db = Path("D:/Services/Jellyfin/Data/data/jellyfin.db")
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA cache_size=-2048")
+        conn.execute("BEGIN")
+        return {path: check_library(conn, path, identities[path][0], media)
+                for path in claims if len(identities[path]) == 1}
+
+
+def library(app, identities):
     movie = app == "radarr"
     db = Path("D:/Docker/Volumes") / app / (app + ".db")
     imports = defaultdict(list)
@@ -72,16 +139,18 @@ def library(app):
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA cache_size=-2048")
         conn.execute("BEGIN")
-        sql = """SELECT m.Id, mm.TmdbId, m.Path, f.Id, f.RelativePath, f.Size
+        sql = """SELECT m.Id, mm.TmdbId, m.Path, f.Id, f.RelativePath, f.Size, m.Id, NULL, NULL, NULL, NULL
                  FROM Movies m JOIN MovieMetadata mm ON m.MovieMetadataId=mm.Id
                  JOIN MovieFiles f ON m.MovieFileId=f.Id AND f.MovieId=m.Id""" if movie else """
-                 SELECT e.Id, s.TvdbId, s.Path, f.Id, f.RelativePath, f.Size
+                 SELECT e.Id, s.TvdbId, s.Path, f.Id, f.RelativePath, f.Size,
+                        s.Id, e.SeasonNumber, e.EpisodeNumber, e.TvdbId, e.Title
                  FROM Episodes e JOIN Series s ON e.SeriesId=s.Id
                  JOIN EpisodeFiles f ON e.EpisodeFileId=f.Id AND f.SeriesId=s.Id"""
-        for owner, external, folder, file_id, name, size in conn.execute(sql):
+        for owner, external, folder, file_id, name, size, title, season, number, episode, episode_title in conn.execute(sql):
             path = local(folder.rstrip("/") + "/" + name)
             if not path.is_relative_to(local(folder)):
                 raise ValueError("File outside title folder")
+            identities[path].append((app, owner, file_id, external, size, title, season, number, episode, episode_title))
             current[owner] = (("movie" if movie else "tv", external), file_id, path, size)
         key = "MovieId" if movie else "EpisodeId"
         for event, owner, kind, digest, title, raw in conn.execute(
@@ -234,11 +303,8 @@ def main():
     data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
     torrents = data["torrents"]
     seerr = available(data["media"])
-    dbs = {app: library(app) for app in ("sonarr", "radarr")}
-    owners = defaultdict(list)
-    for app, (_, _, current) in dbs.items():
-        for owner, ((_, external), file_id, final, _) in current.items():
-            owners[final].append((app, owner, file_id, external))
+    identities = defaultdict(list)
+    dbs = {app: library(app, identities) for app in ("sonarr", "radarr")}
     by_size = defaultdict(set)
     if data.get("verifyDuplicates") is True:
         for app, (_, _, current) in dbs.items():
@@ -269,11 +335,13 @@ def main():
             member["target"] = target
             if target:
                 claims[Path(target)] += 1
+    checks = library_checks(claims, identities, data["media"]) if data.get("checkLibrary") else {}
     sys.stdout.reconfigure(encoding="utf-8")
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(["Hash", "Category", "Index", "Bytes", "Download", "Library", "Evidence", "TorrentDecision",
                   "QBitState", "LinkCount", "SingleLinkBytes", "IdenticalLibrary", "DuplicateSHA256",
-                  "MemberKey", "ArrOwnerId", "ArrFileId", "SeerrExternalId", "OwnershipHold"])
+                  "MemberKey", "ArrOwnerId", "ArrFileId", "SeerrExternalId", "OwnershipHold",
+                  "SharingComplete", "LibraryCheck", "JellyfinId", "JellyfinCodec"])
     for t in torrents:
         age = time.time() - t["added_on"]
         ready = (t["state"] == "stoppedUP" and not t["auto_tmm"] and not t["force_start"]
@@ -286,11 +354,11 @@ def main():
             ids = ("", "", "")
             hold = ""
             if target:
-                matches = owners[Path(target)]
+                matches = identities[Path(target)]
                 if len(matches) != 1 or matches[0][0] != t["category"]:
                     hold = "Ambiguous ARR owner"
                 else:
-                    ids = matches[0][1:]
+                    ids = matches[0][1:4]
                 if claims[Path(target)] > 1:
                     hold = "Multiple downloads reference library file"
             key = f"{t['hash'].lower()}/{m['index']}"
@@ -303,6 +371,10 @@ def main():
             decision = "Hold for sharing or selection"
         elif any(row[-1] for row in rows):
             decision = "Hold for ownership review"
+        elif data.get("checkLibrary") and any(
+                m["target"] and not checks.get(Path(m["target"]), ("",))[0].startswith("Matched")
+                for m in t["files"]):
+            decision = "Hold for library review"
         elif kinds == {"Current hard link"}:
             decision = "Inspect codecs"
         elif kinds == {"Upgrade recorded"}:
@@ -312,7 +384,8 @@ def main():
         for identity, m in zip(rows, t["files"], strict=True):
             out.writerow([t["hash"], t["category"], m["index"], m["size"], str(m["path"]),
                           m["target"], m["evidence"], decision, t["state"],
-                          *storage(m, ownership, by_size), *identity])
+                          *storage(m, ownership, by_size), *identity, int(ready),
+                          *checks.get(Path(m["target"]), ("", "", ""))])
 
 
 if __name__ == "__main__":

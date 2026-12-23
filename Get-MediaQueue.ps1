@@ -5,6 +5,8 @@ Inspect movie and season-pack ownership before HEVC processing.
 Read torrent membership, sharing state and Seerr availability. Match each hash/index to its ARR owner and file. Inspect held upgrades for missing tracks without releasing ownership holds.
 .PARAMETER InspectStreams
 Probe media sequentially and hold upgrades missing protected tracks. Off by default.
+.PARAMETER CheckLibrary
+Check current ARR and Jellyfin identities, Seerr availability, season and request state. Off by default.
 .PARAMETER VerifyDuplicates
 Hash complete, single-link videos against same-sized ARR library files. This can read many gigabytes. A match does not authorize cleanup.
 .EXAMPLE
@@ -17,7 +19,7 @@ Component: HEVC
 Maintainer: HomeLab
 Execution: Manual
 Trigger: Operator review before a media maintenance window
-Parameters: InspectStreams and VerifyDuplicates are off by default.
+Parameters: InspectStreams, CheckLibrary and VerifyDuplicates are off by default.
 Dependencies: PowerShell 7, local qBittorrent, Docker, Seerr, Python 3.13, MediaQueue.py, ffprobe and HEVCStreamPolicy.ps1
 Permissions: Owner of the saved qBittorrent credential with Docker and ARR database read access
 Inputs: Local WebUI APIs, saved DPAPI credential and Seerr media status
@@ -29,7 +31,7 @@ Recovery: Resolve the failed service or inventory check before repeating the rev
 #>
 #requires -Version 7
 [CmdletBinding()]
-param([switch]$InspectStreams,[switch]$VerifyDuplicates)
+param([switch]$InspectStreams,[switch]$VerifyDuplicates,[switch]$CheckLibrary)
 $ErrorActionPreference='Stop'
 $base='http://127.0.0.1:9432'
 $headers=@{Referer="$base/";Origin=$base}
@@ -40,7 +42,14 @@ function Read-TorrentData($path){
     Invoke-RestMethod "$base/api/v2/$path" -WebSession $session -Headers $headers -TimeoutSec 15 -MaximumRedirection 0
 }
 try {
-    $query="const db=new(require('node:sqlite').DatabaseSync)('/app/config/db/db.sqlite3',{readOnly:true}); console.log(JSON.stringify(db.prepare('SELECT mediaType,tvdbId,tmdbId,status FROM media').all()))"
+    $query=@'
+const db = new (require('node:sqlite').DatabaseSync)('/app/config/db/db.sqlite3',{readOnly:true});
+const items = db.prepare('SELECT mediaType,tvdbId,tmdbId,status,externalServiceId,jellyfinMediaId, ' +
+    '(SELECT count(*) FROM media_request r WHERE r.mediaId=m.id AND r.is4k=0 AND r.status IS NOT 5) openRequests, ' +
+    '(SELECT json_group_array(seasonNumber) FROM season s WHERE s.mediaId=m.id AND s.status=5) seasons FROM media m').all();
+for (const item of items) item.seasons=JSON.parse(item.seasons);
+console.log(JSON.stringify(items));
+'@
     $media=& docker.exe exec seerr node --no-warnings -e $query
     if($LASTEXITCODE){throw 'Seerr lookup failed'}
     $all=Read-TorrentData 'torrents/info'
@@ -57,7 +66,7 @@ try {
     if(!$inventory -or (Compare-Object $all $current -Property hash,category,save_path,state,tags)){
         throw 'Torrent roster or paths changed during inspection'
     }
-    $inputData=@{media=($media|ConvertFrom-Json -NoEnumerate);torrents=@($inventory);verifyDuplicates=$VerifyDuplicates.IsPresent}
+    $inputData=@{media=($media|ConvertFrom-Json -NoEnumerate);torrents=@($inventory);verifyDuplicates=$VerifyDuplicates.IsPresent;checkLibrary=$CheckLibrary.IsPresent}
     $rows=$inputData|ConvertTo-Json -Depth 6 -Compress | & 'C:\Program Files\Python313\python.exe' -I -B (Join-Path $PSScriptRoot 'MediaQueue.py')
     if($LASTEXITCODE){throw 'Media queue inspection failed'}
 }finally{
