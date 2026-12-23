@@ -777,19 +777,6 @@ function Run-WorkerOnce {
         }
 
         $reason=[string]$record.Detail
-        $ordinaryRejection=$false
-
-        if ($reason -match '^Savings less than 10 percent: (-?[0-9]+(?:\.[0-9]+)?)%$') {
-            $ordinaryRejection=([double]$Matches[1] -le 10)
-        }
-        elseif ($reason -match '^Frame-index-aligned VMAF below 95 or invalid: ([0-9]+(?:\.[0-9]+)?)$') {
-            $ordinaryRejection=([double]$Matches[1] -lt 95)
-        }
-
-        if (-not $ordinaryRejection) {
-            throw $childFailure
-        }
-
         $id=[int]$record.EpisodeFileId
         Assert ($id -gt 0) 'Invalid rejected episode ID'
 
@@ -800,6 +787,7 @@ function Run-WorkerOnce {
         Assert ([string]$m.Status -eq 'FAILED_REVIEW_REQUIRED') 'Rejection manifest state mismatch'
         Assert ([string]$m.HistoryKey -ceq [string]$record.Key) 'Rejection history mismatch'
         Assert ([string]$m.Error -ceq $reason) 'Rejection reason mismatch'
+        if (!(Test-HEVCRejection $m)) {throw $childFailure}
         Assert ([string]$m.Original -ieq [string]$record.Source) 'Rejection source mismatch'
         Assert ([string]$m.SourceSHA256 -ieq [string]$record.SourceSHA256) 'Rejection source identity mismatch'
         Assert ((SHA ([string]$record.Source)) -eq ([string]$record.SourceSHA256)) 'Rejected source hash changed'

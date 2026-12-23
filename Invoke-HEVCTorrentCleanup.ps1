@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Retain verified library files after successful compression or a documented savings rejection.
+Retain verified library files after successful compression or a verified savings or quality rejection.
 .DESCRIPTION
 Check age, ratio and media evidence against the current qBittorrent queue.
 .EXAMPLE
@@ -13,10 +13,10 @@ Execution: Scheduled
 Trigger: \HomeLab\Media\HEVC\CleanTorrents
 Parameters: [ValidateSet('SelfTest','Preview','Apply','InstallTask','DisableTask')]
     [string]$Mode='Preview', [switch]$AuthorizeTorrentDeletion, [int]$BoundaryCoordinatorPid=0, [ValidateRange(1,365)][int]$MaximumAgeDays=14, [ValidateRange(1,2147483647)][int]$MaxDeletes=2147483647
-Dependencies: PowerShell 7, Sonarr, qBittorrent, FFmpeg, Docker and Seerr
+Dependencies: PowerShell 7, Sonarr, qBittorrent, FFmpeg, Docker, Seerr, HEVCRollbackPolicy.ps1 and HEVCStreamPolicy.ps1
 Permissions: HEVC operator with access to the configured media and worker paths
 Inputs: Check age, ratio and media evidence against the current qBittorrent queue.
-Outputs: Retain verified library files after successful compression or a documented savings rejection.
+Outputs: Retain verified library files after successful compression or a verified savings or quality rejection.
 Logging: D:\Services\HEVC\Logs
 ExitCodes: 0 on success, nonzero on failure. A maintenance deferral may return without processing. 75 signals a deferred operation.
 SideEffects: Authorized apply archives a stopped entry and removes only its verified download link.
@@ -450,7 +450,7 @@ function Protect-TorrentEntry($Checked) {
 }
 
 function Get-RetainedOriginal($M,$Record,[int]$Id) {
-    Require ($M.Error -cmatch '^Savings less than 10 percent: (-?[0-9]+(?:\.[0-9]+)?)%$' -and [double]$Matches[1] -lt 10) 'Not a savings rejection'
+    Require (Test-HEVCRejection $M) 'Unverified savings or quality rejection'
     Require ($Record.Status -eq 'FAILED_REVIEW_REQUIRED' -and $Record.Detail -ceq $M.Error -and $Record.EpisodeFileId -eq $Id) 'Rejection history mismatch'
     Require ($Record.TorrentHash -ieq $M.TorrentHash -and $Record.SourceSHA256 -ieq $M.SourceSHA256 -and $Record.Key -ceq $M.HistoryKey) 'Rejection identity mismatch'
     Require ((Same $Record.Source $M.Original) -and (Under $M.Original 'F:\Media\TV Shows') -and (Under $M.TorrentDownload 'F:\Media\Downloads\Complete\sonarr')) 'Rejected source path mismatch'
@@ -460,6 +460,9 @@ function Get-RetainedOriginal($M,$Record,[int]$Id) {
     RP-Safe (Join-Path $Stages "$Id\Result.json") $Stages
     $links=@(& fsutil.exe hardlink list $M.Original)
     Require ($LASTEXITCODE -eq 0 -and $links.Count -eq 2 -and $links -contains $M.Original.Substring(2) -and $links -contains $M.TorrentDownload.Substring(2)) 'Expected exactly the original library and torrent links'
+    . (Join-Path $PSScriptRoot 'HEVCStreamPolicy.ps1')
+    $probe=Get-HEVCMediaProbe $M.Original
+    Require (@(Get-HEVCStreams $probe).Count -eq $probe.streams.Count) 'Original requires a language remux before cleanup'
     Require ((Hash $M.Original) -ieq $M.SourceSHA256) 'Kept library original changed'
     return [pscustomobject]@{Library=$M.Original;Torrent=$M.TorrentDownload;Backup=$null}
 }
@@ -626,6 +629,16 @@ function SelfTest {
     $tokens=$null;$parseErrors=$null
     $null=[Management.Automation.Language.Parser]::ParseFile($PSCommandPath,[ref]$tokens,[ref]$parseErrors)
     Require (@($parseErrors).Count -eq 0) 'PowerShell parser rejected torrent cleanup candidate'
+    $reject=[pscustomobject]@{Status='FAILED_REVIEW_REQUIRED';Error='Savings less than 10 percent: 9.999999975%'}
+    Require (Test-HEVCRejection $reject) 'Sub-threshold savings rounded to ten'
+    $reject.Error='Savings less than 10 percent: 10%'
+    Require (!(Test-HEVCRejection $reject)) 'Accepted exact threshold as rejection'
+    $reject.Error='Frame-index-aligned VMAF below 95: 94.5'
+    Require (!(Test-HEVCRejection $reject)) 'Quality rejection lacks frame evidence'
+    $reject | Add-Member -NotePropertyMembers @{ValidationMethod='frame-index-aligned-full-video';MatchedFrames=100L;VMAF=94.5}
+    Require (Test-HEVCRejection $reject) 'Verified quality rejection ignored'
+    $reject.VMAF=95.0
+    Require (!(Test-HEVCRejection $reject)) 'Accepted conflicting quality evidence'
     Require ($MaximumAgeDays -eq 14) 'Default calendar-age policy is not 14 days'
     Require ($MaxDeletes -eq 2147483647) 'Default deletion capacity is not unlimited'
     Require ((14*86400) -eq 1209600) 'Age threshold calculation failed'

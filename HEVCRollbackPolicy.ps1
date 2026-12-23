@@ -23,6 +23,23 @@ Recovery: Retain the original media and reconcile its journal.
 #>
 #requires -Version 7.0
 # Shared policy functions. No actions on dot-source.
+function Test-HEVCRejection($Manifest) {
+    if ($Manifest.Status -cne 'FAILED_REVIEW_REQUIRED') {return $false}
+    if ($Manifest.Error -cmatch '^Savings less than 10 percent: (-?[0-9]+(?:\.[0-9]+)?)%$') {
+        return [decimal]$Matches[1] -lt 10
+    }
+    # Earlier quality errors were raised before both frame counts had been checked.
+    if ($Manifest.Error -cnotlike 'Frame-index-aligned VMAF below 95: *') {return $false}
+    foreach ($name in 'VMAF','MatchedFrames','ValidationMethod') {
+        if (!$Manifest.PSObject.Properties[$name]) {return $false}
+    }
+    $score=$Manifest.VMAF
+    return (($score -is [double] -or $score -is [long]) -and [double]::IsFinite($score) -and
+        $score -ge 0 -and $score -lt 95 -and $Manifest.Error -ceq "Frame-index-aligned VMAF below 95: $score" -and
+        $Manifest.ValidationMethod -ceq 'frame-index-aligned-full-video' -and
+        $Manifest.MatchedFrames -is [long] -and $Manifest.MatchedFrames -gt 0)
+}
+
 # Resolve stored paths in memory. The original receipt bytes remain hash-verifiable.
 function Convert-HEVCRecordPath {
     [CmdletBinding()]

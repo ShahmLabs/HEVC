@@ -443,7 +443,11 @@ function Encode-One([object]$Candidate,[string]$SourceHash,[string]$HistoryKey) 
         Require (Test-Path -LiteralPath $target -PathType Leaf) 'Encoder produced no output file'
         $newBytes = (Get-Item -LiteralPath $target).Length
         $savings = ([decimal]$Candidate.OriginalBytes - $newBytes) / $Candidate.OriginalBytes
-        Require ($savings -ge 0.10d) "Savings less than 10 percent: $([math]::Round($savings*100,2))%"
+        Require ($newBytes -gt 0) 'Encoder produced an empty output'
+        if ($savings -lt 0.10d) {
+            $percent = ($savings * 100).ToString('0.##########################',[cultureinfo]::InvariantCulture)
+            throw "Savings less than 10 percent: $percent%"
+        }
         $after = Probe-Media $target
         Check-Streams -Before $before -After $after
         $audioCheck = @('-hide_banner','-nostdin','-nostats','-v','error','-xerror','-i',$target,'-map','0:a','-f','null','NUL')
@@ -477,8 +481,9 @@ function Encode-One([object]$Candidate,[string]$SourceHash,[string]$HistoryKey) 
         $vmaf = Get-Content -LiteralPath $vmafJsonPath -Raw | ConvertFrom-Json
         $matchedFrames = @($vmaf.frames).Count
         Require ($matchedFrames -gt 0) 'VMAF report contains no matched frames'
-        $score = [double]$vmaf.pooled_metrics.vmaf.mean
-        Require ([double]::IsFinite($score) -and $score -ge 95) "Frame-index-aligned VMAF below 95 or invalid: $score"
+        $score = $vmaf.pooled_metrics.vmaf.mean
+        Require (($score -is [double] -or $score -is [long]) -and [double]::IsFinite($score) -and $score -ge 0 -and $score -le 100) 'Missing or invalid VMAF score'
+        $score = [double]$score
         # A comparison can score well even after truncation. Count decoded frames on both sides.
         foreach ($entry in @(@{ Label='source'; File=$Candidate.Source },@{ Label='output'; File=$target })) {
             Write-Host "VALIDATION: Counting decoded frames - $($entry.Label) (12 threads)"
@@ -492,6 +497,10 @@ function Encode-One([object]$Candidate,[string]$SourceHash,[string]$HistoryKey) 
         $status.MatchedFrames = $matchedFrames
         $status.FrameRate = $rate
         $status.ValidationMethod = 'frame-index-aligned-full-video'
+        if ($score -lt 95) {
+            $status.VMAF = $score
+            throw "Frame-index-aligned VMAF below 95: $score"
+        }
         $status.Status = 'VALIDATED_STAGED_ONLY'
         $status.FinishedAt = (Get-Date).ToString('o')
         $status.VMAF = [math]::Round($score,3)

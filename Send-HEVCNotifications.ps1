@@ -373,7 +373,7 @@ function Emit-Journal([string]$Raw,[string]$File,[int]$Line) {
                 $meta['Reason']='Insufficient compression savings'
                 $meta['SavingsResult']=$Matches[1]
             }
-            elseif($detail -match '^Frame-index-aligned VMAF below 95 or invalid: ([0-9]+(?:\.[0-9]+)?)$' -and [double]$Matches[1] -lt 95) {
+            elseif($detail -match '^Frame-index-aligned VMAF below 95(?: or invalid)?: ([0-9]+(?:\.[0-9]+)?)$' -and [double]$Matches[1] -lt 95) {
                 $name='HEVC | Quality gate rejected'
                 $message="Episode ID $id did not meet the minimum VMAF score of 95. $detail No library replacement was recorded."
                 $type='warning'
