@@ -178,6 +178,52 @@ $LegacyStageAbsenceEvidence = @(
         AbsenceCause='UNKNOWN'
         EvidenceObservedLocal='2026-11-24 18:04:20'
         EvidenceSource='LIVE HEVC coordinator log'
+    },
+    [pscustomobject]@{
+        EpisodeFileId=116
+        HistoryKey='116|A1E3196C92DA96A291F6C003AF01E3240678E0756BF49C7E27E372E4163F2A17|f:\media\tv shows\rick and morty\rick and morty - s05e07 - gotron jerrysis rickvangelion webrip-1080p.mkv'
+        TorrentHash='b12f104b7907a6440b1d21f8037032189b46e975'
+        OriginalHash='A1E3196C92DA96A291F6C003AF01E3240678E0756BF49C7E27E372E4163F2A17'
+        EncodedHash='CC79889FEC1C5DFE0ABFC6CAFB1704253F1EE25D1CEAAAB93875EAEDBB4B7CAA'
+        VMAF=96.476
+        SavingsPct=33.77
+        StagePath='F:\Media\HEVC\Staging\116\validated.hevc.mkv'
+        ManifestPath='F:\Media\HEVC\Staging\116\Result.json'
+        ManifestSHA256='93F4AD19F3BAD6D3869BE92FCD9EEE3A974BED3071FCB86AEFB2B62E5877DFE6'
+        ReceiptPath='F:\Media\HEVC\Rollback\Automated-HEVC\116\commit-20261124-070134.json'
+        ReceiptSHA256='6183D03761FD068A07145C3B4692E658D87D9AEC148272F275E80E7814D1B604'
+        LibraryPath='F:\Media\TV Shows\Rick and Morty\Rick and Morty - S05E07 - Gotron Jerrysis Rickvangelion WEBRip-1080p.mkv'
+        LibraryHash='CC79889FEC1C5DFE0ABFC6CAFB1704253F1EE25D1CEAAAB93875EAEDBB4B7CAA'
+        BackupPath='F:\Media\HEVC\Rollback\Automated-HEVC\116\original-20261124-070134.mkv'
+        BackupHash='A1E3196C92DA96A291F6C003AF01E3240678E0756BF49C7E27E372E4163F2A17'
+        TorrentPath='F:\Media\Downloads\Complete\sonarr\Rick.and.Morty.S05E07.Gotron.Jerrysis.Rickvangelion.1080p.WEBRip.DDP5.1.x264-NOGRP[eztv.re].mkv'
+        AbsenceEvidence='RETENTION_LOG_CONFIRMED'
+        AbsenceCause='RETENTION_REMOVED_STAGE_FILE'
+        EvidenceObservedLocal='2026-11-24 10:27:01'
+        EvidenceSource='Retention-20261124.log'
+    },
+    [pscustomobject]@{
+        EpisodeFileId=127
+        HistoryKey='127|5EA6DC8D93F7ED2170947853FD734D1DC228CF15C0653405F0D795EB6CD5EE17|f:\media\tv shows\that time i got reincarnated as a slime\that time i got reincarnated as a slime - s04e04 - invitation webdl-1080p.mkv'
+        TorrentHash='bc178403ff339550fdf45f31f57929bdb58ef435'
+        OriginalHash='5EA6DC8D93F7ED2170947853FD734D1DC228CF15C0653405F0D795EB6CD5EE17'
+        EncodedHash='7198E2E5AFEEE4EA8C23B27B3BA12CD2D16201443678F5F65ADD3CA2A37F746E'
+        VMAF=96.888
+        SavingsPct=72.4
+        StagePath='F:\Media\HEVC\Staging\127\validated.hevc.mkv'
+        ManifestPath='F:\Media\HEVC\Staging\127\Result.json'
+        ManifestSHA256='603D13AFC3C1D2F0B395769FE81389E8B92431D6AEEAF8C802286B9B5B1EF782'
+        ReceiptPath='F:\Media\HEVC\Rollback\Automated-HEVC\127\commit-20261124-075043.json'
+        ReceiptSHA256='0B4377BBF4C9A780A694FFDBE4EBEB21112611F52232453805D1F9E89F55E591'
+        LibraryPath='F:\Media\TV Shows\That Time I Got Reincarnated as a Slime\That Time I Got Reincarnated as a Slime - S04E04 - Invitation WEBDL-1080p.mkv'
+        LibraryHash='7198E2E5AFEEE4EA8C23B27B3BA12CD2D16201443678F5F65ADD3CA2A37F746E'
+        BackupPath='F:\Media\HEVC\Rollback\Automated-HEVC\127\original-20261124-075043.mkv'
+        BackupHash='5EA6DC8D93F7ED2170947853FD734D1DC228CF15C0653405F0D795EB6CD5EE17'
+        TorrentPath='F:\Media\Downloads\Complete\sonarr\[Asakura] Tensei Shitara Slime Datta Ken 4th Season - 04 [1080p WEB AAC x264] [069DF8B0].mkv'
+        AbsenceEvidence='RETENTION_LOG_CONFIRMED'
+        AbsenceCause='RETENTION_REMOVED_STAGE_FILE'
+        EvidenceObservedLocal='2026-11-24 10:30:45'
+        EvidenceSource='Retention-20261124.log'
     }
 )
 $script:Session=$null
@@ -337,6 +383,7 @@ function AssertHistoricalStageAbsenceLogEvidence([object]$Proof) {
         if(-not $script:LegacyAbsenceEvidenceCache.ContainsKey('Retention')){
             $path=Join-Path 'D:\Services\HEVC' 'Logs\Staging-Retention\Retention-20261124.log'
             Require (Test-Path -LiteralPath $path -PathType Leaf) "ID $id historical retention log is missing"
+            Require ((Hash $path) -ceq 'EA90DF0950408AC002DFD6EBD234E6E87A4C90F63F42E2CA2F65F2987248C6DB') 'Historical staging retention log changed'
             $script:LegacyAbsenceEvidenceCache['Retention']=Get-Content -LiteralPath $path -Raw -ErrorAction Stop
         }
         $text=[string]$script:LegacyAbsenceEvidenceCache['Retention']
@@ -560,6 +607,12 @@ function CheckCandidate([object]$M,[object[]]$Torrents,[object[]]$SonarrFiles,[h
             }
         }
     }
+    if(!$keepOriginal){
+        . (Join-Path $PSScriptRoot 'HEVCStreamPolicy.ps1')
+        $probe=Get-HEVCMediaProbe $r.Library
+        Require (@(Get-HEVCStreams $probe).Count -eq $probe.streams.Count) "ID $id requires a language remux"
+        Require (@(Get-HEVCMissingTracks (Get-HEVCMediaProbe $r.Torrent) $probe).Count -eq 0) "ID $id missing protected tracks"
+    }
     $matchingSonarr=@($SonarrFiles | Where-Object {[int]$_.id -eq $id})
     Require ($matchingSonarr.Count -eq 1) "ID $id Sonarr entry missing or duplicate"
     $sonarrFile=$matchingSonarr[0]
@@ -598,6 +651,10 @@ function CheckCandidate([object]$M,[object[]]$Torrents,[object[]]$SonarrFiles,[h
         }
     }
     if($LedgerStates.ContainsKey($torrentHash)) {throw "ID $id has previous cleanup transaction state $($LedgerStates[$torrentHash].State), manual review required"}
+    $inventory=@(Get-ArchiveInventory | Where-Object Hash -eq $torrentHash)
+    Require ($inventory.Count -eq 1 -and $inventory[0].ArrFileId -eq $id -and $inventory[0].Library -ieq $r.Library -and
+        $inventory[0].Download -ieq $r.Torrent -and !$inventory[0].OwnershipHold -and $inventory[0].JellyfinId -and
+        $inventory[0].LibraryCheck -in 'Matched','Matched by series, numbering and title') "ID $id library or ownership check pending"
     Assert-LibraryAvailability $id $r.Library
     return [pscustomobject]@{Id=$id;Hash=$torrentHash;OriginalSHA=$torrentFileHash;EncodedSHA=$libraryHash;Download=[string]$r.Torrent;Library=[string]$r.Library;AgeDays=$ageDays;Ratio=[math]::Round($ratio,3);Reason=$eligibilityReason;MiB=[math]::Round((Get-Item -LiteralPath ([string]$r.Torrent)).Length/1MB,2);Receipt=[string]$r.Backup;StageRetired=($stageAbsenceEvidence -in @('RETIREMENT_LEDGER_CONFIRMED','RETENTION_LOG_CONFIRMED'));StageAbsenceEvidence=$stageAbsenceEvidence}
 }
@@ -797,8 +854,8 @@ function SelfTest {
     try {AssertLegacyStageAbsenceEvidence 129 $legacyManifest $legacyReceipt $legacy[0].StagePath $legacy[0].LibraryPath $legacy[0].BackupPath $legacy[0].TorrentPath $legacy[0].ManifestPath $legacy[0].ManifestSHA256 $legacy[0].ReceiptPath $legacy[0].ReceiptSHA256 $legacy[0].LibraryHash $legacy[0].BackupHash $legacy[0].OriginalHash -SkipHistoricalLogCheck} catch {$legacyRejected=$true}
     Require $legacyRejected 'Unlisted failed-review ID 129 was accepted by legacy stage-absence allowlist'
     $allowIds=@($LegacyStageAbsenceEvidence | ForEach-Object {[int]$_.EpisodeFileId} | Sort-Object)
-    Require (($allowIds -join ',') -eq '4,6,92,93,95') 'Legacy stage-absence allowlist scope changed'
-    Log 'SELFTEST PASS: ratio 2 OR 14-day age, unlimited default, conservative paths, unique-file guard, journal semantics, nested API arrays, confirmed retirement ledger, five hash-bound legacy stage absences, failed-review exclusion'
+    Require (($allowIds -join ',') -eq '4,6,92,93,95,116,127') 'Legacy stage-absence allowlist scope changed'
+    Log 'SELFTEST PASS: ratio 2 OR 14-day age, unlimited default, conservative paths, unique-file guard, journal semantics, nested API arrays, confirmed retirement ledger, seven hash-bound legacy stage absences, failed-review exclusion'
 }
 function InstallTask {
     Require $AuthorizeTorrentDeletion.IsPresent 'Installation requires -AuthorizeTorrentDeletion'
