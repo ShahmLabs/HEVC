@@ -18,8 +18,8 @@ Inputs: Read the local queue and defer while HEVC operations are busy.
 Outputs: Enforce calendar sharing policy on eligible qBittorrent transfers.
 Logging: D:\Services\HEVC\Logs
 ExitCodes: 0 on success, nonzero on failure. A maintenance deferral may return without processing.
-SideEffects: May update torrent sharing limits.
-Recovery: Restore the previous qBittorrent limits.
+SideEffects: Updates sharing limits and stops media downloads that would consume the 10 GiB reserve.
+Recovery: Resume held downloads after freeing space.
 #>
 #requires -Version 7.0
 $ErrorActionPreference = 'Stop'
@@ -174,6 +174,19 @@ try {
 
     if ($managed.Count -eq 0) {
         throw 'No managed torrents returned'
+    }
+
+    # Reserve room for backup verification and staging across concurrent downloads.
+    $budget = (Get-PSDrive F).Free - 10GB
+    foreach ($item in $managed | Sort-Object amount_left) {
+        if ($item.save_path -notlike '/data/Torrenting/Seerr/*' -or $item.amount_left -le 0 -or
+            $item.state -notin 'downloading','stalledDL','queuedDL','forcedDL','metaDL','forcedMetaDL') {continue}
+        if ($item.amount_left -gt $budget) {
+            Post-Qbit 'torrents/stop' @{hashes=$item.hash}
+            Log "SPACE HOLD: $($item.hash) remaining=$($item.amount_left) budget=$budget"
+        } else {
+            $budget -= $item.amount_left
+        }
     }
 
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()

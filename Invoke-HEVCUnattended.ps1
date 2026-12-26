@@ -651,6 +651,20 @@ function Handle-Stage([object]$Candidate,[bool]$CommitAllowed,[bool]$Reconcile) 
     if ($success.Count -eq 1) {
         $other=@($receipts | Where-Object { $_.File -ine $success[0].File -and [string]$_.Data.Status -in @('PREPARED','REPLACED_POSTCHECK_PENDING','CRITICAL_ROLLBACK_FAILED','REVIEW_REQUIRED') })
         Assert ($other.Count -eq 0 -or ($id -eq 3 -and $other.Count -eq 1 -and (Split-Path -Leaf $other[0].File) -eq 'commit-20261121-003426.json')) 'Competing unresolved receipt requires review'
+        $removed=Join-Path (Split-Path -Parent $Journal) 'RemovedMedia.json'
+        if ($last.Status -eq 'COMMITTED' -and (Test-Path -LiteralPath $removed)) {
+            $entries=@(Get-Content -LiteralPath $removed -Raw | Convert-HEVCRecordPath | ConvertFrom-Json | Where-Object HistoryKey -CEQ $m.HistoryKey)
+            if ($entries.Count) {
+                $receipt=$success[0].Data
+                Assert ($entries.Count -eq 1 -and $receipt.Status -eq 'COMMITTED' -and
+                    $entries[0].ManifestSHA256 -ceq (SHA $Candidate.Path) -and
+                    $entries[0].ReceiptSHA256 -ceq (SHA $success[0].File)) "Removed media evidence mismatch ID $id"
+                foreach($path in $receipt.Library,$receipt.Torrent,$receipt.Backup,$receipt.Encoded) {
+                    Assert (!(Test-Path -LiteralPath $path)) "Removed media path in use again ID $id"
+                }
+                return 'REMOVED_BY_OPERATOR'
+            }
+        }
         $historicalProof=Verify-Completed $m $success[0].Data
         if($Mode -in @('RunOnce','LifecycleAudit') -and $last.Status -eq 'COMMITTED'){
             RP-ReviewExpiry $success[0] $historicalProof ($Mode -eq 'RunOnce' -and $CommitAllowed -and $Reconcile)
@@ -796,12 +810,7 @@ function Invoke-MemberCycle {
     Assert ($script:Held -and $AuthorizeLibraryReplacement.IsPresent -and $Mode -eq 'RunOnce') 'Authorized controller required'
     Assert-MaintenanceBoundary
     $key=Get-PendingMember
-    if(!$key){
-        $null=Invoke-Child $Worker @('-Mode','RunOnce','-NextMember')
-        Assert-MaintenanceBoundary
-        $key=Get-PendingMember
-        if(!$key){return 'None'}
-    }
+    if(!$key){return 'None'}
     if(!(Read-MemberCommit $key)){
         Assert-MaintenanceBoundary
         $null=Invoke-Child $Commit @('-Mode','Commit','-MemberKey',$key,'-AllowCommit')
@@ -977,7 +986,7 @@ try {
                 $matches=@($stages | Where-Object {[string]$_.Manifest.HistoryKey -ceq [string]$record.Key})
                 Assert ($matches.Count -eq 1) 'Committed history has missing or ambiguous validated manifest'
                 $result=Handle-Stage $matches[0] $false $false
-                Assert ($result -in @('COMPLETE','HISTORICAL_VERIFIED')) "Unexpected audit outcome $result"
+                Assert ($result -in @('COMPLETE','HISTORICAL_VERIFIED','REMOVED_BY_OPERATOR')) "Unexpected audit outcome $result"
                 Log "LIFECYCLE AUDIT PASS ID $($record.EpisodeFileId) outcome=$result"
             } catch {
                 $failures++
@@ -1052,6 +1061,10 @@ try {
         if (Test-Path -LiteralPath (Join-Path 'D:\Services\HEVC' 'State\CoordinatorStop.request')) {
             Log 'GRACEFUL STOP: cycle boundary reached; no encoding or commit active'
             break
+        }
+        if ((Get-PSDrive F).Free -lt 10GB) {
+            Log 'DEFERRED: less than 10 GiB free on F: before a new encoding cycle'
+            return
         }
         Log "CYCLE ${i}: run one eligible source, stage, validate, then guarded commit"
         Assert-MaintenanceBoundary

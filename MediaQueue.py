@@ -14,7 +14,7 @@ Inputs: UTF-8 JSON from the PowerShell collector on stdin
 Outputs: CSV with hash/index member keys, category-scoped ARR IDs and ownership holds. Never deletion instructions.
 Logging: Exceptions on stderr
 ExitCodes: 0 on complete inventory, nonzero on failure
-SideEffects: None
+SideEffects: recordLinks atomically saves verified torrent ownership during cleanup.
 Recovery: Refresh the inventory after resolving inconsistent metadata.
 Example: Run Get-MediaQueue.ps1 from PowerShell.
 """
@@ -138,7 +138,7 @@ def library_checks(claims, identities, entries):
                 for path in claims if len(identities[path]) == 1}
 
 
-def library(app, identities):
+def library(app, identities, titles):
     movie = app == "radarr"
     db = Path("D:/Docker/Volumes") / app / (app + ".db")
     imports = defaultdict(list)
@@ -148,6 +148,10 @@ def library(app, identities):
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA cache_size=-2048")
         conn.execute("BEGIN")
+        lookup = ("SELECT mm.TmdbId,mm.Title FROM Movies m JOIN MovieMetadata mm ON m.MovieMetadataId=mm.Id"
+                  if movie else "SELECT TvdbId,Title FROM Series")
+        for external, name in conn.execute(lookup):
+            titles[app, external] = name
         sql = """SELECT m.Id, mm.TmdbId, m.Path, f.Id, f.RelativePath, f.Size, m.Id, NULL, NULL, NULL, NULL
                  FROM Movies m JOIN MovieMetadata mm ON m.MovieMetadataId=mm.Id
                  JOIN MovieFiles f ON m.MovieFileId=f.Id AND f.MovieId=m.Id""" if movie else """
@@ -424,12 +428,58 @@ def member_progress(torrent, members, checks):
     return result
 
 
+def review_removal(t, rows, checks, titles, data, records, ready):
+    # Only previously verified, all-video hardlinks qualify. Never infer intent from missing files.
+    app, key = t["category"], t["hash"]
+    if (app not in ("sonarr", "radarr") or t["tags"] or not re.fullmatch("[a-f0-9]{40}", key)
+            or t["save_path"] != "/data/Torrenting/Seerr/Complete/" + app):
+        return False
+    members = t["files"]
+    if any(not present(m["path"], m["size"]) or m["progress"] != 1 or not m["priority"]
+           or m["evidence"] == "Shared torrent path" for m in members):
+        return False
+    stamps = [[m["index"], str(m["path"]), *fingerprint(m["path"])[:-1]] for m in members]
+    ids = {r[3] for r in rows}
+    if (len(ids) == 1 and all(not r[-1] for r in rows)
+            and all(m["evidence"] == "Current hard link"
+                    and checks.get(Path(m["target"]), ("",))[0].startswith("Matched") for m in members)):
+        external = ids.pop()
+        if sum(a == app and name == titles[app, external] for (a, _), name in titles.items()) != 1:
+            records.pop(key, None)
+            return False
+        records[key] = dict(app=app, external=external, title=titles[app, external], stamps=stamps,
+                            paths=[m["target"] for m in members], added=t["added_on"], seen=time.time())
+        return False
+    prior = records.get(key)
+    if not prior or prior["app"] != app or prior["added"] != t["added_on"] or stamps != prior["stamps"]:
+        return False
+    movie = app == "radarr"
+    external = prior["external"]
+    media = [m for m in data["media"] if m["mediaType"] == ("movie" if movie else "tv")
+             and m["tmdbId" if movie else "tvdbId"] == external]
+    if (len(media) != 1 or media[0]["status"] != 7 or media[0]["externalServiceId"] is not None
+            or media[0]["jellyfinMediaId"] or (app, external) in titles
+            or any(a == app and name == prior["title"] for (a, _), name in titles.items())
+            or any(Path(p).exists() for p in prior["paths"])
+            or any(m["path"].stat().st_nlink != 1 for m in members)):
+        return False
+    message = ("[Radarr] Removed movie " if movie else "[Sonarr] Removed series ") + prior["title"]
+    for event in data["removals"]:
+        if (event["message"] == message and
+                prior["seen"] < datetime.fromisoformat(event["timestamp"]).timestamp() <= time.time()):
+            prior["removed"] = event["timestamp"]
+    return ready and "removed" in prior
+
+
 def main():
     data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
     torrents = data["torrents"]
     seerr = available(data["media"])
     identities = defaultdict(list)
-    dbs = {app: library(app, identities) for app in ("sonarr", "radarr")}
+    titles = {}
+    ledger = Path("D:/Services/HEVC/State/SeerrLinks.json")
+    records = json.loads(ledger.read_text(encoding="utf-8")) if "removals" in data and ledger.exists() else {}
+    dbs = {app: library(app, identities, titles) for app in ("sonarr", "radarr")}
     by_size = defaultdict(set)
     if data.get("verifyDuplicates") is True:
         for app, (_, _, current) in dbs.items():
@@ -533,6 +583,8 @@ def main():
             decision = "Verify replacement media"
         else:
             decision = "Hold for review"
+        if "removals" in data and review_removal(t, rows, checks, titles, data, records, ready):
+            decision = "Confirmed Seerr removal"
         for identity, m in zip(rows, t["files"], strict=True):
             details = ["", "", ""] if verify_duplicates else []
             if m["storage"][2]:
@@ -547,6 +599,12 @@ def main():
                           m["target"], m["evidence"], decision, t["state"],
                           *m["storage"], *identity, int(ready),
                           *checks.get(Path(m["target"]), ("", "", "")), progress.get(identity[0], ""), *details])
+
+
+    if data.get("recordLinks"):
+        temp = ledger.with_suffix(".tmp")
+        temp.write_text(json.dumps({k: v for k, v in records.items() if k in hashes}), encoding="utf-8")
+        temp.replace(ledger)
 
 
 if __name__ == "__main__":
