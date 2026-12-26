@@ -2,7 +2,7 @@
 .SYNOPSIS
 Select the streams to retain when processing a library video.
 .DESCRIPTION
-Keep video, attachments, Japanese, Arabic, English and unidentified tracks. Distinguish signs and honorific subtitles when comparing replacements. Stop if no permitted audio remains.
+Retain every stream, including all audio and subtitle languages. Distinguish signs and honorific subtitles when comparing replacements. Stop if no audio is present.
 .EXAMPLE
 Get-HEVCStreams $probe
 .NOTES
@@ -46,12 +46,7 @@ function Get-HEVCTrackLanguage($Stream) {
 }
 
 function Get-HEVCStreams($Probe) {
-    $kept=foreach($stream in $Probe.streams) {
-        if($stream.codec_type -in 'audio','subtitle') {
-            if((Get-HEVCTrackLanguage $stream) -notin 'jpn','eng','ara','und','mul','zxx','unk'){continue}
-        }
-        $stream
-    }
+    $kept=$Probe.streams
     if(!@($kept | Where-Object codec_type -eq 'audio').Count){throw 'No permitted audio would remain. Original held for review.'}
     $kept
 }
