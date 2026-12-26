@@ -816,7 +816,12 @@ function Invoke-MemberCycle {
     Assert ($script:Held -and $AuthorizeLibraryReplacement.IsPresent -and $Mode -eq 'RunOnce') 'Authorized controller required'
     Assert-MaintenanceBoundary
     $key=Get-PendingMember
-    if(!$key){return 'None'}
+    if(!$key){
+        $null=Invoke-Child $Worker @('-Mode','RunOnce','-NextMember')
+        Assert-MaintenanceBoundary
+        $key=Get-PendingMember
+        if(!$key){return 'None'}
+    }
     if(!(Read-MemberCommit $key)){
         Assert-MaintenanceBoundary
         $null=Invoke-Child $Commit @('-Mode','Commit','-MemberKey',$key,'-AllowCommit')
