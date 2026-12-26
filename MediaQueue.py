@@ -46,7 +46,10 @@ def local(path):
 
 
 def historical(path):
-    old = local(path)
+    return migrated_path(local(path))
+
+
+def migrated_path(old):
     for folder, new in (("Downloads/Complete", "Torrenting/Seerr/Complete"),
                         ("Movies", "Final/Movies"), ("TV Shows", "Final/TV Shows")):
         if old.is_relative_to(ROOT / folder):
@@ -340,6 +343,7 @@ def storage(member, ownership, by_size):
 
 
 def member_identity(row):
+    row = dict(row, Download=migrated_path(Path(row["Download"])), Library=migrated_path(Path(row["Library"])))
     return tuple(str(row[k]) for k in ("MemberKey", "Category", "ArrOwnerId", "ArrFileId",
                                        "SeerrExternalId", "Download", "Library", "Bytes"))
 
