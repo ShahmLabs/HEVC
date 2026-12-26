@@ -520,7 +520,7 @@ function CheckCandidate([object]$M,[object[]]$Torrents,[object[]]$SonarrFiles,[h
     $torrentHash=[string]$M.TorrentHash
     Require ($torrentHash -match '^[a-fA-F0-9]{40}$') "ID $id manifest torrent hash invalid"
     $torrentHash=$torrentHash.ToLowerInvariant()
-    Require ($HistoryStates.ContainsKey([string]$M.HistoryKey)) "ID $id missing history"
+    Require ($M.PSObject.Properties['HistoryKey'] -and $HistoryStates.ContainsKey([string]$M.HistoryKey)) "ID $id missing history"
     # Cheap time/ratio gate BEFORE hashing gigabytes of data.
     # Age is calendar time since qBittorrent added_on, not actual seeding_time.
     $match=@($Torrents | Where-Object {[string]$_.hash -ieq $torrentHash})
@@ -908,6 +908,18 @@ try {
     Require ($sonarrFiles.Count -gt 0) 'Sonarr returned no episode files, refusing cleanup'
     Log "Inventory Sonarr=$($sonarrFiles.Count), qBittorrent=$($torrents.Count), stageRetirementRecords=$($stageRetirementStates.Count)"
     $candidates=@()
+    $MemberRoot=Join-Path (Split-Path -Parent $Rollbacks) 'Members'
+    $inventory=@(& (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -CheckLibrary -ReviewRemovals -RecordLinks:($Mode -eq 'Apply') | ConvertFrom-Csv)
+    foreach($group in $inventory | Group-Object Hash){
+        if($group.Group[0].TorrentDecision -ne 'Confirmed Seerr removal'){continue}
+        $key=$group.Name
+        if($ledgerStates.ContainsKey($key) -or $historyStates.Values.TorrentHash -contains $key -or
+            (Test-Path -LiteralPath (Join-Path $MemberRoot $key))){
+            Log "HOLD: HEVC recovery history for removed title $key"
+            continue
+        }
+        $candidates+=[pscustomobject]@{Hash=$key;SeerrRemoval=$group.Group}
+    }
     foreach($folder in @(Get-ChildItem -LiteralPath $Stages -Directory -ErrorAction Stop)) {
         if ($Mode -eq 'Apply' -and (Test-Path -LiteralPath (Join-Path 'D:\Services\HEVC' 'State\MaintenanceDrain.request.json'))) {
             Log 'DRAINED: cleanup scan stopped before next candidate; no deletion started';return
@@ -939,10 +951,8 @@ try {
             Log "ELIGIBLE ID=$($candidate.Id) ageDays=$($candidate.AgeDays) ratio=$($candidate.Ratio) reason=$($candidate.Reason) stageEvidence=$($candidate.StageAbsenceEvidence) originalMiB=$($candidate.MiB) torrent=$($candidate.Hash)"
         } catch {Log "BLOCKED stage=$($folder.Name): $($_.Exception.Message)"}
     }
-    $MemberRoot=Join-Path (Split-Path -Parent $Rollbacks) 'Members'
     if(Test-Path -LiteralPath $MemberRoot -PathType Container){
         RP-Safe $MemberRoot (Split-Path -Parent $Rollbacks)
-        $inventory=@(Get-ArchiveInventory)
         foreach($group in $inventory | Group-Object Hash){
             if($group.Group[0].TorrentDecision -ne 'Verified group'){continue}
             $key=$group.Name
@@ -960,6 +970,26 @@ try {
     foreach($candidate in $candidates | Select-Object -First $MaxDeletes) {
         if (Test-Path -LiteralPath (Join-Path 'D:\Services\HEVC' 'State\MaintenanceDrain.request.json')) {
             Log 'DRAINED: cleanup stopped between complete deletion transactions';return
+        }
+        if($candidate.PSObject.Properties['SeerrRemoval']){
+            $key=$candidate.Hash
+            $fresh=@(& (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -CheckLibrary -ReviewRemovals |
+                ConvertFrom-Csv | Where-Object Hash -eq $key)
+            Require ($fresh.Count -eq $candidate.SeerrRemoval.Count -and
+                !(Compare-Object $candidate.SeerrRemoval $fresh -CaseSensitive -Property MemberKey,Download,Bytes,Category,TorrentDecision)) 'Seerr removal evidence changed'
+            Assert-GroupSelection $fresh $false
+            foreach($row in $fresh){RP-Safe $row.Download (Join-Path 'F:\Media\Downloads\Complete' $row.Category)}
+            Require (!(Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) 'Maintenance requested'
+            Log "Removing confirmed Seerr download $key members=$($fresh.Count)"
+            PostQ 'torrents/delete' @{hashes=$key;deleteFiles='true'}
+            for($attempt=0;$attempt -lt 20;$attempt++){
+                Start-Sleep -Milliseconds 500
+                if(!@(ExpandApiRecords (GetQ "torrents/info?hashes=$key")).Count -and
+                    !@($fresh | Where-Object {Test-Path -LiteralPath $_.Download}).Count){break}
+            }
+            Require ($attempt -lt 20) "Seerr download removal not confirmed $key"
+            $processed++
+            continue
         }
         if($candidate.PSObject.Properties['Members']){
             $memberLock=[Threading.Mutex]::new($false,'Local\MediaHEVCValidationWorker')
