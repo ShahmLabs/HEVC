@@ -56,19 +56,21 @@ console.log(JSON.stringify(items));
 '@
     $media=& docker.exe exec seerr node --no-warnings -e $query
     if($LASTEXITCODE){throw 'Seerr lookup failed'}
-    $all=Read-TorrentData 'torrents/info'
-    $inventory=foreach($torrent in $all){
-        $hash=$torrent.hash
-        if($hash -notmatch '^[0-9a-fA-F]{40}$'){throw 'Unknown torrent identifier'}
-        $files=Read-TorrentData "torrents/files?hash=$hash"
-        if(!$files.Count){throw "Missing membership for $hash"}
-        $row=$torrent | Select-Object hash,category,save_path,added_on,ratio,state,progress,amount_left,auto_tmm,force_start,tags
-        $members=@($files | Select-Object index,name,size,priority,progress)
-        $row | Add-Member -MemberType NoteProperty -Name files -Value $members -PassThru
-    }
-    $current=Read-TorrentData 'torrents/info'
-    if(!$inventory -or (Compare-Object $all $current -Property hash,category,save_path,state,tags)){
-        throw 'Torrent roster or paths changed during inspection'
+    for($attempt=1;$attempt -le 3;$attempt++){
+        $all=Read-TorrentData 'torrents/info'
+        $inventory=foreach($torrent in $all){
+            $hash=$torrent.hash
+            if($hash -notmatch '^[0-9a-fA-F]{40}$'){throw 'Unknown torrent identifier'}
+            $files=Read-TorrentData "torrents/files?hash=$hash"
+            if(!$files.Count){throw "Missing membership for $hash"}
+            $row=$torrent | Select-Object hash,category,save_path,added_on,ratio,state,progress,amount_left,auto_tmm,force_start,tags
+            $members=@($files | Select-Object index,name,size,priority,progress)
+            $row | Add-Member -MemberType NoteProperty -Name files -Value $members -PassThru
+        }
+        $current=Read-TorrentData 'torrents/info'
+        if($inventory -and !(Compare-Object $all $current -Property hash,category,save_path,state,tags)){break}
+        if($attempt -eq 3){throw 'Torrent roster or paths changed during inspection'}
+        Start-Sleep -Seconds 2
     }
     $inputData=@{media=($media|ConvertFrom-Json -NoEnumerate);torrents=@($inventory);verifyDuplicates=$VerifyDuplicates.IsPresent;checkLibrary=$CheckLibrary.IsPresent}
     if($RecordLinks -and !$ReviewRemovals){throw 'RecordLinks requires removal review'}
