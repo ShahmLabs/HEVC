@@ -121,7 +121,7 @@ foreach($item in $inventory){
         $video=@($probe.streams | Where-Object { $_.codec_type -eq 'video' -and $_.disposition.attached_pic -eq 0 })
         $codec=$video.codec_name -join ','
         $kept=@()
-        try{$kept=@(Get-HEVCStreams $probe)}
+        try{$kept=@(Get-HEVCStreams $probe -ForComparison)}
         catch{if($_.Exception.Message -notlike 'No permitted audio*'){throw}}
         if($video.Count -eq 1 -and $kept.Count -gt 0 -and [IO.Path]::GetExtension($item.Library) -eq '.mkv'){
             $remove=$probe.streams.Count-$kept.Count
@@ -129,6 +129,7 @@ foreach($item in $inventory){
                 $missing=@(Get-HEVCMissingTracks (Get-HEVCMediaProbe $item.Download) $probe)
                 if(!$heldUpgrade -and !$missing.Count){$action='Verify upgrade'}
             }
+            elseif(Test-HEVCAmbiguousTracks $probe){$missing=@('ambiguous-language')}
             elseif($codec -eq 'h264'){$action='Encode candidate'}
             elseif($codec -in 'hevc','av1','vp9'){$action=if($remove -gt 0){'Remux candidate'}else{'Keep original'}}
         }

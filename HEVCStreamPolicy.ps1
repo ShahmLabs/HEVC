@@ -2,7 +2,7 @@
 .SYNOPSIS
 Select the streams to retain when processing a library video.
 .DESCRIPTION
-Retain every stream, including all audio and subtitle languages. Distinguish signs and honorific subtitles when comparing replacements. Stop if no audio is present.
+Retain every stream, including all audio and subtitle languages. Distinguish signs and honorific subtitles when comparing replacements. Hold missing audio and ambiguous track languages for review.
 .EXAMPLE
 Get-HEVCStreams $probe
 .NOTES
@@ -45,14 +45,24 @@ function Get-HEVCTrackLanguage($Stream) {
     }
 }
 
-function Get-HEVCStreams($Probe) {
+function Test-HEVCAmbiguousTracks($Probe) {
+    foreach($stream in $Probe.streams){
+        if($stream.codec_type -notin 'audio','subtitle'){continue}
+        $language=Get-HEVCTrackLanguage $stream
+        if($language -notmatch '^[a-z]{2,3}$' -or $language -in 'und','mul','zxx','mis'){return $true}
+    }
+    return $false
+}
+
+function Get-HEVCStreams($Probe,[switch]$ForComparison) {
     $kept=$Probe.streams
     if(!@($kept | Where-Object codec_type -eq 'audio').Count){throw 'No permitted audio would remain. Original held for review.'}
+    if(!$ForComparison -and (Test-HEVCAmbiguousTracks $Probe)){throw 'Ambiguous track language. Original held for review.'}
     $kept
 }
 
 function Get-HEVCTrackLabels($Probe) {
-    foreach($stream in Get-HEVCStreams $Probe){
+    foreach($stream in Get-HEVCStreams $Probe -ForComparison){
         if($stream.codec_type -notin 'audio','subtitle'){continue}
         $label=$stream.codec_type+'-'+(Get-HEVCTrackLanguage $stream)
         if($stream.codec_type -eq 'subtitle' -and $stream.PSObject.Properties['tags'] -and
@@ -69,6 +79,7 @@ function Get-HEVCTrackLabels($Probe) {
 }
 
 function Get-HEVCMissingTracks($Original,$Replacement) {
+    if((Test-HEVCAmbiguousTracks $Original) -or (Test-HEVCAmbiguousTracks $Replacement)){'ambiguous-language'}
     $available=[Collections.Generic.List[string]]::new()
     foreach($label in Get-HEVCTrackLabels $Replacement){$available.Add($label)}
     foreach($label in Get-HEVCTrackLabels $Original){
