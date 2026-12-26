@@ -226,6 +226,21 @@ $LegacyStageAbsenceEvidence = @(
         EvidenceSource='Retention-20261124.log'
     }
 )
+# Reviewed 26 Dec. Bind both immutable inputs and the historical observation.
+# Index by episode file ID: manifest SHA, receipt SHA, log source, timestamp.
+$ReconciledStages=@{
+    111=@('22BCAA5A3E52910202B65DBE0BB5F436C0498244C1FB9C824554223BE31FD583','FE41674E48F286C7154734994E426ACBECA950FB095CAE410A6AB7A82ECAC931','Retention','2026-11-24 04:26:00')
+    113=@('33AB8286532CE26E6AC16401DAB35D239A5433111FFCFB615BE8379BDDBECDC2','76115F82C3D85F79066F6A369A02BEA805BE684D83BD507621D73C30CF02A38A','Retention','2026-11-24 15:55:15')
+    114=@('EF12208FE8F5DAC82B65730F27A6E7AE1C0480E3113B212ECBE6A42C107AF049','76E25770389988AB2954C9D04C38E5FA085019998711E73C0A5279335F5FE3EF','Coordinator','2026-11-23 00:03:05')
+    115=@('81D3DE21A8EBF5E3830B64F52814898CF3956443421061119C8104FCF43BE6BE','08E4F8D6B7E5D71E571365A24F79A636E82038F0AF5808F4F0211C2925186F1F','Coordinator','2026-11-23 00:04:11')
+    118=@('6E3646E47260C562FBD00D9EBE528633499E546D5D0813045E73AB2C2D24A3C9','811037D5979BEE3E1A52D06BE88CD6C205E2B720E91EFA93C193A0217FAFB7F2','Retention','2026-11-24 04:53:05')
+    119=@('FEDEBD099646BC2BE7023B8D9DDBC8B24057C4832C57C3E2B58F308BA3F496B6','9CE08ECF5F174E80B21FC24DE2EA046EE0A99AED51EE9A42938C1A6AF208F458','Retention','2026-11-24 10:28:54')
+    120=@('6EAB062ED566D89FE3491EA4A76637952837AE63D1ACF8D32257B94F75727E7E','BD74E914E90BE80982559544F8980DD74C8A3BE34300DE54B30F47160D912D00','Coordinator','2026-11-23 00:05:10')
+    123=@('78961BB99D6A1E97BD57FDB2874E68B8B1C345EC38A85315D77F2F158B5522EA','EBB942C6D8D8CDD468A073D79F96AAB41A2032ACC3E1376D4E5DD4ABEB4F7D50','Retention','2026-11-24 05:23:24')
+    124=@('1F16D6DA3240B47D394145AEC1AE55920DCF9D4BD3AAACEA55B34064B642AD02','42538F293B47260E1B87B75C3142885A01BB86D9A6973187981326FD948F9857','Retention','2026-11-23 18:52:26')
+    125=@('F20C4DFC6043ADF0CE00ECDA8953207E343474D1B44D1A0432218C484CAD2302','E0AF9023467B0F81BF0B61E600B91C83042AE17295178CFDEF945B98A90483EF','Retention','2026-11-24 04:27:49')
+    128=@('EAAB4F644DE7A5532C2493EACD776944A9E45619FDB5F0E26D1B011EABA7E893','25CD218569206D62D31B6866FB5AA21A348EB958384048BD854BFA537C380590','Coordinator','2026-11-23 00:06:17')
+}
 $script:Session=$null
 $script:LegacyAbsenceEvidenceCache=$null
 $script:QHeaders=@{Referer="$QbitBase/";Origin=$QbitBase}
@@ -287,10 +302,11 @@ function ExpandApiRecords([object]$Value) {
     }
     Write-Output $Value
 }
-function GetAllSonarrFiles {
+function GetAllSonarrFiles([switch]$AllowEmpty) {
     $all=[Collections.Generic.List[object]]::new()
-    $series=@(ExpandApiRecords (Sonarr 'series'))
-    Require ($series.Count -gt 0) 'Sonarr returned no series'
+    $response=Sonarr 'series'
+    $series=@(ExpandApiRecords $response)
+    Require ($series.Count -gt 0 -or ($AllowEmpty -and $response -is [array] -and $response.Count -eq 0)) 'Sonarr returned no series'
     foreach($item in $series) {
         Require ($null -ne $item -and $null -ne $item.PSObject.Properties['id']) 'Sonarr series record missing id'
         $idText=[string]$item.id
@@ -380,13 +396,18 @@ function AssertHistoricalStageAbsenceLogEvidence([object]$Proof) {
     $id=[int]$Proof.EpisodeFileId
     if($null -eq $script:LegacyAbsenceEvidenceCache){$script:LegacyAbsenceEvidenceCache=@{}}
     if([string]$Proof.AbsenceEvidence -eq 'RETENTION_LOG_CONFIRMED'){
-        if(-not $script:LegacyAbsenceEvidenceCache.ContainsKey('Retention')){
-            $path=Join-Path 'D:\Services\HEVC' 'Logs\Staging-Retention\Retention-20261124.log'
+        $logName='Retention-'+$Proof.EvidenceObservedLocal.Substring(0,10).Replace('-','')+'.log'
+        if(-not $script:LegacyAbsenceEvidenceCache.ContainsKey($logName)){
+            $path=Join-Path 'D:\Services\HEVC' "Logs\Staging-Retention\$logName"
             Require (Test-Path -LiteralPath $path -PathType Leaf) "ID $id historical retention log is missing"
-            Require ((Hash $path) -ceq 'EA90DF0950408AC002DFD6EBD234E6E87A4C90F63F42E2CA2F65F2987248C6DB') 'Historical staging retention log changed'
-            $script:LegacyAbsenceEvidenceCache['Retention']=Get-Content -LiteralPath $path -Raw -ErrorAction Stop
+            $expectedLogs=@{
+                'Retention-20261123.log'='436894BD2355E30D0EE2C0C836857BA1D2135B96C8F32AA00E6090C36B8432C3'
+                'Retention-20261124.log'='EA90DF0950408AC002DFD6EBD234E6E87A4C90F63F42E2CA2F65F2987248C6DB'
+            }
+            Require ((Hash $path) -ceq $expectedLogs[$logName]) 'Historical staging retention log changed'
+            $script:LegacyAbsenceEvidenceCache[$logName]=Get-Content -LiteralPath $path -Raw -ErrorAction Stop
         }
-        $text=[string]$script:LegacyAbsenceEvidenceCache['Retention']
+        $text=[string]$script:LegacyAbsenceEvidenceCache[$logName]
         $verified="VERIFIED: ID $id,"
         $retired="[$($Proof.EvidenceObservedLocal)] RETIRED: ID $id"
         Require ($text.Contains($verified) -and $text.Contains($retired)) "ID $id historical retention retirement log evidence is missing"
@@ -410,6 +431,27 @@ function AssertHistoricalStageAbsenceLogEvidence([object]$Proof) {
     })
     Require ($matches.Count -ge 1) "ID $id historical coordinator log does not prove absent staging plus committed completion"
 }
+function Get-ReconciledStageProof([int]$Id) {
+    $manifest=Join-Path $Stages "$Id\Result.json"
+    $receipts=@(Get-ChildItem -LiteralPath (Join-Path $Rollbacks "$Id") -Filter 'commit-*.json' -File -Force)
+    Require ($receipts.Count -eq 1) "ID $Id ambiguous receipt"
+    $receipt=$receipts[0].FullName
+    $mh,$rh,$source,$time=$ReconciledStages[$Id]
+    Require ((Hash $manifest) -ceq $mh -and (Hash $receipt) -ceq $rh) "ID $Id reviewed evidence changed"
+    $m=RP-Json $manifest
+    $r=RP-Json $receipt
+    $retired=$source -eq 'Retention'
+    [pscustomobject]@{
+        EpisodeFileId=$Id;HistoryKey=$m.HistoryKey;TorrentHash=$m.TorrentHash
+        OriginalHash=$m.OriginalSHA256;EncodedHash=$m.EncodedSHA256;VMAF=$m.VMAF;SavingsPct=$m.SavingsPct
+        StagePath=$m.EncodedFile;ManifestPath=$manifest;ManifestSHA256=$mh;ReceiptPath=$receipt;ReceiptSHA256=$rh
+        LibraryPath=$m.Original;LibraryHash=$m.EncodedSHA256;BackupPath=$r.Backup;BackupHash=$m.OriginalSHA256
+        TorrentPath=$m.TorrentDownload;EvidenceObservedLocal=$time;EvidenceSource=$source
+        AbsenceEvidence=if($retired){'RETENTION_LOG_CONFIRMED'}else{'COORDINATOR_OBSERVED_ABSENT_CAUSE_UNKNOWN'}
+        AbsenceCause=if($retired){'RETENTION_REMOVED_STAGE_FILE'}else{'UNKNOWN'}
+    }
+}
+
 function AssertLegacyStageAbsenceEvidence(
     [int]$Id,
     [object]$Manifest,
@@ -428,6 +470,7 @@ function AssertLegacyStageAbsenceEvidence(
     [switch]$SkipHistoricalLogCheck
 ) {
     $matches=@($LegacyStageAbsenceEvidence | Where-Object {[int]$_.EpisodeFileId -eq $Id})
+    if($ReconciledStages.ContainsKey($Id)){$matches+=Get-ReconciledStageProof $Id}
     Require ($matches.Count -eq 1) "ID $Id has no unique allowlisted legacy stage-absence evidence"
     $proof=$matches[0]
     Require ([int]$Manifest.EpisodeFileId -eq $Id) "ID $Id legacy manifest episode identity mismatch"
@@ -514,13 +557,38 @@ function Get-RetainedOriginal($M,$Record,[int]$Id) {
     return [pscustomobject]@{Library=$M.Original;Torrent=$M.TorrentDownload;Backup=$null}
 }
 
+# ID 1 was committed manually after its automated attempt was abandoned.
+# Never treat the failed manifest as an approval or remove the separate backup.
+function Get-ManualCommitOne($M) {
+    $folder=Join-Path $Stages '1\Full-CRF18-V1'
+    $approval=Join-Path $folder 'Commit-Approval.json'
+    $audit=Join-Path $folder 'Commit-Audit.json'
+    Require ((Hash (Join-Path $Stages '1\Result.json')) -ceq 'FBCEC1E795365C65328EF51706779A1F5D3308F2635482BCD7FAB25558976494' -and
+        (Hash $approval) -ceq '934048F9576E3DBDA7B4326EE5CD764EF29BDFE36FC36EE21388D142E1C2B29C' -and
+        (Hash $audit) -ceq '3CB4DBE4AB6CB711817BB3398E7E67296051ECA575B7F912715649C217C08FFB') 'Manual approval evidence changed'
+    $a=RP-Json $approval
+    $r=RP-Json $audit
+    Require ($a.Approved -eq $true -and $a.VMAF -ge 95 -and $a.Frames -eq 34525 -and $r.SavingsPercent -ge 10 -and
+        $r.Phase -ceq 'Committed' -and $r.SonarrEpisodeFileId -eq 1 -and $r.OriginalSHA256 -ceq $a.OriginalSHA256 -and
+        $r.HEVCSHA256 -ceq $a.OutputSHA256 -and (Same $r.Library $M.Original) -and (Same $r.TorrentPath $M.TorrentDownload) -and
+        !(Test-Path -LiteralPath $r.Staged) -and !(Test-Path -LiteralPath (Join-Path $Rollbacks '1'))) 'Manual commit identity mismatch'
+    RP-Safe $r.Backup 'F:\Media\HEVC\Rollback\Slime-S04E22'
+    RP-Safe $r.Library 'F:\Media\Final\TV Shows'
+    RP-Safe $r.TorrentPath 'F:\Media\Torrenting\Seerr\Complete\sonarr'
+    Require ((Hash $r.Backup) -ceq $a.OriginalSHA256 -and (Hash $r.TorrentPath) -ceq $a.OriginalSHA256 -and
+        (Hash $r.Library) -ceq $a.OutputSHA256) 'Manual commit content changed'
+    [pscustomobject]@{Library=$r.Library;Torrent=$r.TorrentPath;Backup=$r.Backup;OriginalHash=$a.OriginalSHA256;EncodedHash=$a.OutputSHA256}
+}
+
 function CheckCandidate([object]$M,[object[]]$Torrents,[object[]]$SonarrFiles,[hashtable]$HistoryStates,[hashtable]$LedgerStates,[hashtable]$StageRetirementStates) {
     $id=[int]$M.EpisodeFileId
     Require ($id -gt 0 -and [string]$M.Status -in 'VALIDATED_STAGED_ONLY','FAILED_REVIEW_REQUIRED') "ID $id manifest is not a validated staged-only record"
     $torrentHash=[string]$M.TorrentHash
     Require ($torrentHash -match '^[a-fA-F0-9]{40}$') "ID $id manifest torrent hash invalid"
     $torrentHash=$torrentHash.ToLowerInvariant()
-    Require ($M.PSObject.Properties['HistoryKey'] -and $HistoryStates.ContainsKey([string]$M.HistoryKey)) "ID $id missing history"
+    $manual=$id -eq 1 -and $M.Status -eq 'FAILED_REVIEW_REQUIRED' -and !$M.PSObject.Properties['HistoryKey'] -and
+        !@($HistoryStates.Values | Where-Object EpisodeFileId -eq 1).Count
+    Require ($manual -or ($M.PSObject.Properties['HistoryKey'] -and $HistoryStates.ContainsKey([string]$M.HistoryKey))) "ID $id missing history"
     # Cheap time/ratio gate BEFORE hashing gigabytes of data.
     # Age is calendar time since qBittorrent added_on, not actual seeding_time.
     $match=@($Torrents | Where-Object {[string]$_.hash -ieq $torrentHash})
@@ -540,8 +608,13 @@ function CheckCandidate([object]$M,[object[]]$Torrents,[object[]]$SonarrFiles,[h
     $ageReached=($ageSeconds -ge ([double]$MaximumAgeDays*86400))
     Require ($ratioReached -or $ageReached) "ID $id ratio=$([math]::Round($ratio,3)) and age=$ageDays days; requires ratio >=2 OR age >=$MaximumAgeDays days"
     $eligibilityReason=if($ratioReached){'RATIO_2'}else{'AGE_LIMIT'}
-    $keepOriginal=$M.Status -eq 'FAILED_REVIEW_REQUIRED'
-    if($keepOriginal){
+    $keepOriginal=!$manual -and $M.Status -eq 'FAILED_REVIEW_REQUIRED'
+    if($manual){
+        $r=Get-ManualCommitOne $M
+        $libraryHash=$r.EncodedHash
+        $torrentFileHash=$r.OriginalHash
+        $stageAbsenceEvidence='MANUAL_COMMIT_VERIFIED'
+    }elseif($keepOriginal){
         $r=Get-RetainedOriginal $M $HistoryStates[[string]$M.HistoryKey] $id
         $torrentFileHash=$libraryHash=$M.SourceSHA256
         $stageAbsenceEvidence='KEEP_ORIGINAL'
@@ -588,7 +661,7 @@ function CheckCandidate([object]$M,[object[]]$Torrents,[object[]]$SonarrFiles,[h
         # V10: reject unsupported absent-stage records before expensive media hashing.
         if (!$remux -and -not $stageExists -and -not $StageRetirementStates.ContainsKey([string]$id)) {
             $earlyProof=@($LegacyStageAbsenceEvidence | Where-Object {[int]$_.EpisodeFileId -eq $id})
-            Require ($earlyProof.Count -eq 1) "ID $id has no unique allowlisted legacy stage-absence evidence"
+            Require (($earlyProof.Count -eq 1) -or $ReconciledStages.ContainsKey($id)) "ID $id has no unique allowlisted legacy stage-absence evidence"
         }
         $libraryHash=Hash ([string]$r.Library)
         $backupHash=RP-VerifiedHash $r
@@ -682,6 +755,9 @@ function Assert-GroupSelection($Rows,[bool]$Protected) {
         Require ($t.category -ceq '' -and ($t.tags -split ',\s*') -contains 'HEVCArchived') 'Archive protection missing'
     }else{
         $age=[datetimeoffset]::UtcNow.ToUnixTimeSeconds()-[long]$t.added_on
+        if($Rows[0].TorrentDecision -ceq 'Confirmed Seerr removal'){
+            Require (!$t.tags -and $t.save_path -ceq ('/data/Torrenting/Seerr/Complete/'+$Rows[0].Category)) 'Seerr torrent scope changed'
+        }
         Require ($t.category -ceq $Rows[0].Category -and ($t.tags -split ',\s*') -notcontains 'HEVCArchived' -and
             $t.amount_left -eq 0 -and $t.progress -eq 1 -and $t.added_on -gt 0 -and $age -ge 0 -and
             [double]::IsFinite([double]$t.ratio) -and $t.ratio -ge 0 -and
@@ -865,7 +941,8 @@ function SelfTest {
     Require $legacyRejected 'Unlisted failed-review ID 129 was accepted by legacy stage-absence allowlist'
     $allowIds=@($LegacyStageAbsenceEvidence | ForEach-Object {[int]$_.EpisodeFileId} | Sort-Object)
     Require (($allowIds -join ',') -eq '4,6,92,93,95,116,127') 'Legacy stage-absence allowlist scope changed'
-    Log 'SELFTEST PASS: ratio 2 OR 14-day age, unlimited default, conservative paths, unique-file guard, journal semantics, nested API arrays, confirmed retirement ledger, seven hash-bound legacy stage absences, failed-review exclusion'
+    Require ((($ReconciledStages.Keys | Sort-Object) -join ',') -eq '111,113,114,115,118,119,120,123,124,125,128') 'Reconciled stage scope changed'
+    Log 'SELFTEST PASS: ratio 2 OR 14-day age, unlimited default, conservative paths, unique-file guard, journal semantics, nested API arrays, confirmed retirement ledger, seven legacy and eleven reconciled stage absences, failed-review exclusion'
 }
 function InstallTask {
     Require $AuthorizeTorrentDeletion.IsPresent 'Installation requires -AuthorizeTorrentDeletion'
@@ -904,8 +981,8 @@ try {
     $ledgerStates=LedgerEvents
     $stageRetirementStates=GetStageRetirementStates
     $torrents=@(ExpandApiRecords (GetQ 'torrents/info'))
-    $sonarrFiles=@(GetAllSonarrFiles)
-    Require ($sonarrFiles.Count -gt 0) 'Sonarr returned no episode files, refusing cleanup'
+    # A confirmed Seerr deletion may have removed the last series.
+    $sonarrFiles=@(GetAllSonarrFiles -AllowEmpty)
     Log "Inventory Sonarr=$($sonarrFiles.Count), qBittorrent=$($torrents.Count), stageRetirementRecords=$($stageRetirementStates.Count)"
     $candidates=@()
     $MemberRoot=Join-Path (Split-Path -Parent $Rollbacks) 'Members'
@@ -913,14 +990,16 @@ try {
     foreach($group in $inventory | Group-Object Hash){
         if($group.Group[0].TorrentDecision -ne 'Confirmed Seerr removal'){continue}
         $key=$group.Name
-        if($ledgerStates.ContainsKey($key) -or $historyStates.Values.TorrentHash -contains $key -or
-            (Test-Path -LiteralPath (Join-Path $MemberRoot $key))){
+        # MediaQueue checks pending stages and verifies keep-original receipts twice.
+        if($ledgerStates.ContainsKey($key) -or $historyStates.Values.TorrentHash -contains $key){
             Log "HOLD: HEVC recovery history for removed title $key"
             continue
         }
         $candidates+=[pscustomobject]@{Hash=$key;SeerrRemoval=$group.Group}
     }
+    if(!$sonarrFiles.Count){Log 'HOLD: empty Sonarr library, only confirmed Seerr removals allowed'}
     foreach($folder in @(Get-ChildItem -LiteralPath $Stages -Directory -ErrorAction Stop)) {
+        if(!$sonarrFiles.Count){break}
         if ($Mode -eq 'Apply' -and (Test-Path -LiteralPath (Join-Path 'D:\Services\HEVC' 'State\MaintenanceDrain.request.json'))) {
             Log 'DRAINED: cleanup scan stopped before next candidate; no deletion started';return
         }
@@ -951,7 +1030,7 @@ try {
             Log "ELIGIBLE ID=$($candidate.Id) ageDays=$($candidate.AgeDays) ratio=$($candidate.Ratio) reason=$($candidate.Reason) stageEvidence=$($candidate.StageAbsenceEvidence) originalMiB=$($candidate.MiB) torrent=$($candidate.Hash)"
         } catch {Log "BLOCKED stage=$($folder.Name): $($_.Exception.Message)"}
     }
-    if(Test-Path -LiteralPath $MemberRoot -PathType Container){
+    if($sonarrFiles.Count -and (Test-Path -LiteralPath $MemberRoot -PathType Container)){
         RP-Safe $MemberRoot (Split-Path -Parent $Rollbacks)
         foreach($group in $inventory | Group-Object Hash){
             if($group.Group[0].TorrentDecision -ne 'Verified group'){continue}
@@ -977,6 +1056,9 @@ try {
                 ConvertFrom-Csv | Where-Object Hash -eq $key)
             Require ($fresh.Count -eq $candidate.SeerrRemoval.Count -and
                 !(Compare-Object $candidate.SeerrRemoval $fresh -CaseSensitive -Property MemberKey,Download,Bytes,Category,TorrentDecision)) 'Seerr removal evidence changed'
+            Require ($fresh.Count -gt 0 -and !@($fresh | Where-Object {
+                $_.TorrentDecision -cne 'Confirmed Seerr removal' -or $_.OwnershipHold -or $_.LinkCount -ne '1' -or $_.SharingComplete -ne '1'
+            }).Count) 'Seerr group is no longer safe to remove'
             Assert-GroupSelection $fresh $false
             foreach($row in $fresh){RP-Safe $row.Download (Join-Path 'F:\Media\Torrenting\Seerr\Complete' $row.Category)}
             Require (!(Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) 'Maintenance requested'

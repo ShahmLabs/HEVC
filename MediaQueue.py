@@ -22,6 +22,7 @@ import csv
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
 import sys
@@ -462,6 +463,41 @@ def member_progress(torrent, members, checks):
     return result
 
 
+def removal_receipts_safe(key, members, paths):
+    # A title can be deleted between verified keep-original members of a pack.
+    # Never release a pending stage, backup, archive transaction or replacement.
+    if os.path.lexists(ROOT / "HEVC/Staging/Members" / key):
+        return False
+    base = ROOT / "HEVC/Rollback/Members" / key
+    if not os.path.lexists(base):
+        return True
+    expected = {str(m["index"]): (m, path) for m, path in zip(members, paths, strict=True)}
+    try:
+        if base.resolve(strict=True) != base:
+            return False
+        for directory in base.iterdir():
+            if directory.name not in expected or directory.resolve(strict=True) != directory:
+                return False
+            m, library = expected[directory.name]
+            if {p.name for p in directory.iterdir()} != {"Commit.json", "Stage"}:
+                return False
+            receipt, stage = directory / "Commit.json", directory / "Stage/Member.json"
+            if any(p.resolve(strict=True) != p or p.stat().st_nlink != 1 for p in (receipt, stage)):
+                return False
+            r = json.loads(receipt.read_bytes())
+            if (r["Status"] != "LIBRARY_VERIFIED" or not r["LibraryVerifiedUtc"]
+                    or r["Action"] != "Keep original" or r["Backup"] or "Retirement" in r
+                    or r["Member"]["MemberKey"] != f"{key}/{directory.name}"
+                    or migrated_path(Path(r["Member"]["Download"])) != m["path"]
+                    or migrated_path(Path(r["Member"]["Library"])) != library
+                    or r["StageSHA256"].lower() != digest(stage)
+                    or not (r["OutputHash"] == r["OriginalHash"] == digest(m["path"]).upper())):
+                return False
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return True
+
+
 def review_removal(t, rows, checks, titles, data, records, ready):
     # Only previously verified, all-video hardlinks qualify. Never infer intent from missing files.
     app, key = t["category"], t["hash"]
@@ -485,24 +521,34 @@ def review_removal(t, rows, checks, titles, data, records, ready):
                             paths=[m["target"] for m in members], added=t["added_on"], seen=time.time())
         return False
     prior = records.get(key)
-    if not prior or prior["app"] != app or prior["added"] != t["added_on"] or stamps != prior["stamps"]:
+    if (not prior or prior["app"] != app or prior["added"] != t["added_on"]
+            or len(prior["paths"]) != len(members) or stamps != prior["stamps"]
+            or any(r[-1] for r in rows) or any(m["target"] for m in members)):
         return False
     movie = app == "radarr"
     external = prior["external"]
     media = [m for m in data["media"] if m["mediaType"] == ("movie" if movie else "tv")
              and m["tmdbId" if movie else "tvdbId"] == external]
+    paths = [Path(p) for p in prior["paths"]]
+    folder = ROOT / "Final" / ("Movies" if movie else "TV Shows")
     if (len(media) != 1 or media[0]["status"] != 7 or media[0]["externalServiceId"] is not None
+            or media[0]["openRequests"] or len(set(paths)) != len(paths)
+            or any(not p.is_relative_to(folder) or ".." in p.parts for p in paths)
             or media[0]["jellyfinMediaId"] or (app, external) in titles
             or any(a == app and name == prior["title"] for (a, _), name in titles.items())
-            or any(Path(p).exists() for p in prior["paths"])
-            or any(m["path"].stat().st_nlink != 1 for m in members)):
+            or any(m["path"].suffix.lower() not in VIDEO for m in members)):
         return False
     message = ("[Radarr] Removed movie " if movie else "[Sonarr] Removed series ") + prior["title"]
     for event in data["removals"]:
         if (event["message"] == message and
                 prior["seen"] < datetime.fromisoformat(event["timestamp"]).timestamp() <= time.time()):
             prior["removed"] = event["timestamp"]
-    return ready and "removed" in prior
+    # Keep the explicit event while waiting for sharing or filesystem updates.
+    return (ready and "removed" in prior
+            and prior["seen"] < datetime.fromisoformat(prior["removed"]).timestamp() <= time.time()
+            and all(not os.path.lexists(p) for p in paths)
+            and all(m["path"].stat().st_nlink == 1 for m in members)
+            and removal_receipts_safe(key, members, paths))
 
 
 def main():
