@@ -12,6 +12,7 @@ Maintainer: HomeLab
 Execution: Operator invocation
 Trigger: Operator invocation
 Parameters: [ValidateSet('Preview','Commit','VerifyMember','RetireMember','SelfTest','Install')][string]$Mode='Preview', [int]$EpisodeFileId=0, [switch]$AllowCommit
+    MemberBatch optionally names the approved December 26 list for manual member preview or commit only.
     MemberKey defaults to unset. Use a hash/index instead of EpisodeFileId for a staged member. VerifyMember and RetireMember are read-only unless AllowCommit is set.
 Dependencies: PowerShell 7, Sonarr, ffprobe. Member commits also use Radarr, Get-MediaQueue.ps1 and Export-HEVCRemux.ps1.
 Permissions: HEVC operator with access to the configured media and worker paths
@@ -28,6 +29,7 @@ param(
     [ValidateSet('Preview','Commit','VerifyMember','RetireMember','SelfTest','Install')][string]$Mode='Preview',
     [int]$EpisodeFileId=0,
     [ValidatePattern('\A[0-9a-fA-F]{40}/(0|[1-9][0-9]*)\z')][string]$MemberKey,
+    [string]$MemberBatch,
     [switch]$AllowCommit
 )
 $ErrorActionPreference='Stop'
@@ -305,6 +307,16 @@ function Test-MemberOutput($Manifest,$Row,[string]$Work) {
     Assert (@(Get-HEVCMissingTracks $before (Probe $expected)).Count -eq 0) 'Protected tracks missing'
 }
 
+function Get-MemberReserveLimit($Row) {
+    if(!$MemberBatch){return 15GB}
+    Assert ($Mode -in 'Preview','Commit' -and $MemberKey -ceq $Row.MemberKey) 'Explicit member required'
+    $bytes=[IO.File]::ReadAllBytes($MemberBatch)
+    Assert ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) -ceq '4000FA37DEB2F724826425405884CAA9FDFCFB11ECAD53F619E36363ADF25307') 'Unapproved member batch'
+    $approved=@([Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Csv | Where-Object MemberKey -CEQ $MemberKey)
+    Assert ($approved.Count -eq 1 -and !(Compare-Object $approved @($Row) -CaseSensitive -Property Category,ArrFileId,ArrOwnerId,SeerrExternalId,JellyfinId,Library,Download,Bytes)) 'Member outside approved batch'
+    return 55GB
+}
+
 function Invoke-MemberCommit([string]$Key) {
     $torrentHash,$index=$Key.ToLowerInvariant().Split('/')
     $relative="Members\$torrentHash\$index"
@@ -329,8 +341,8 @@ function Invoke-MemberCommit([string]$Key) {
     $replace=$m.Action -ne 'Keep original'
     if($replace){
         $size=(Get-Item -LiteralPath $m.Output).Length
-        Assert (((RP-Bytes)+[long]$row.Bytes+$size+1MB) -le 15GB) 'Insufficient rollback reserve'
-        Assert ((Get-PSDrive F).Free -gt ($size+1GB)) 'Insufficient replacement space'
+        Assert (((RP-Bytes)+[long]$row.Bytes+$size+1MB) -le (Get-MemberReserveLimit $row)) 'Insufficient rollback reserve'
+        Assert ((Get-PSDrive F).Free -gt ($size+10GB)) 'Insufficient replacement space'
     }
     if($Mode -eq 'Preview'){Write-Host "Member preflight passed: $Key ($($m.Action))";return}
     Assert ($Mode -eq 'Commit' -and $AllowCommit.IsPresent) 'Member replacement requires Commit and AllowCommit'
