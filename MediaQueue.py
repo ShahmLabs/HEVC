@@ -26,8 +26,9 @@ import re
 import sqlite3
 import sys
 import time
+import tempfile
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path, PurePosixPath
@@ -141,14 +142,43 @@ def library_checks(claims, identities, entries):
                 for path in claims if len(identities[path]) == 1}
 
 
+@contextmanager
+def arr_snapshot(db):
+    # Windows SQLite cannot coordinate WAL locks with the Linux container.
+    # Open only a stable private copy, letting SQLite rebuild its shared index.
+    wal = db.with_name(db.name + "-wal")
+    def read_pair():
+        main = db.read_bytes()
+        try:
+            return main, wal.read_bytes()
+        except FileNotFoundError:
+            return main, b""
+
+    for _ in range(3):
+        main, log = read_pair()
+        if (main, log) == read_pair():
+            break
+    else:
+        raise RuntimeError(f"{db.name} changed during snapshot")
+    with tempfile.TemporaryDirectory() as folder:
+        target = Path(folder) / db.name
+        target.write_bytes(main)
+        if log:
+            (Path(folder) / wal.name).write_bytes(log)
+        with closing(sqlite3.connect(target)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise RuntimeError(f"{db.name} snapshot failed integrity check")
+            yield conn
+
+
 def library(app, identities, titles):
     movie = app == "radarr"
     db = Path("D:/Docker/Volumes") / app / (app + ".db")
     imports = defaultdict(list)
     events = defaultdict(list)
     current = {}
-    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
-        conn.execute("PRAGMA query_only=ON")
+    with arr_snapshot(db) as conn:
         conn.execute("PRAGMA cache_size=-2048")
         conn.execute("BEGIN")
         lookup = ("SELECT mm.TmdbId,mm.Title FROM Movies m JOIN MovieMetadata mm ON m.MovieMetadataId=mm.Id"

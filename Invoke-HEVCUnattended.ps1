@@ -393,6 +393,12 @@ function Local-Path([string]$Path) {
     if ($Path -match '^/data/(?<rest>.+)$') {return 'F:\Media\'+($Matches.rest -replace '/','\')}
     return ($Path -replace '/','\')
 }
+function Historical-Path([string]$Path) {
+    if ($Path.StartsWith('/data/TV Shows/',[StringComparison]::OrdinalIgnoreCase)) {
+        $Path='/data/Final/'+$Path.Substring(6)
+    }
+    return Local-Path $Path
+}
 function Read-Receipts([int]$Id) {
     $folder=Join-Path $RollbackRoot ([string]$Id)
     $result=@()
@@ -472,7 +478,7 @@ function Get-V50HistoricalDisposition([object]$Manifest,[object]$Receipt) {
     }
     Assert ($same.Count -eq 0) 'Duplicate Sonarr file ID'
     $history=@(foreach($batch in @(Invoke-HEVCSonarrRead -Uri "$SonarrBase/history/series?seriesId=$sid" -Headers $headers -TimeoutSeconds 45)){foreach($row in $batch){$row}})
-    $oldImports=@($history | Where-Object {$_.eventType -eq 'downloadFolderImported' -and [string]$_.data.fileId -eq [string]$id -and (Local-Path ([string]$_.data.importedPath)) -ieq $oldPath -and [string]$_.downloadId -ieq [string]$Manifest.TorrentHash})
+    $oldImports=@($history | Where-Object {$_.eventType -eq 'downloadFolderImported' -and [string]$_.data.fileId -eq [string]$id -and (Historical-Path ([string]$_.data.importedPath)) -ieq $oldPath -and [string]$_.downloadId -ieq [string]$Manifest.TorrentHash})
     Assert ($oldImports.Count -eq 1) 'Historical import identity absent or ambiguous'
     Assert ([int]$oldImports[0].seriesId -eq $sid -and [datetimeoffset]$oldImports[0].date -le [datetimeoffset]$Receipt.TimeUtc) 'Original import chronology or series identity mismatch'
     $eid=[int]$oldImports[0].episodeId
@@ -483,10 +489,10 @@ function Get-V50HistoricalDisposition([object]$Manifest,[object]$Receipt) {
     Assert ($current.Count -eq 1) 'Current Sonarr file absent or ambiguous'
     $p=Local-Path ([string]$current[0].path)
     Assert ($p.StartsWith(((Local-Path ([string]$owners[0].path)).TrimEnd('\')+'\'),[StringComparison]::OrdinalIgnoreCase)) 'Replacement outside series'
-    $deleted=@($history | Where-Object {$_.eventType -eq 'episodeFileDeleted' -and [int]$_.episodeId -eq $eid -and [string]$_.data.reason -ceq 'Upgrade' -and (Local-Path ([string]$_.sourceTitle)) -ieq $oldPath -and [int64]$_.data.size -eq [int64]$Manifest.EncodedBytes -and [datetimeoffset]$_.date -ge [datetimeoffset]$Receipt.TimeUtc})
+    $deleted=@($history | Where-Object {$_.eventType -eq 'episodeFileDeleted' -and [int]$_.episodeId -eq $eid -and [string]$_.data.reason -ceq 'Upgrade' -and (Historical-Path ([string]$_.sourceTitle)) -ieq $oldPath -and [int64]$_.data.size -eq [int64]$Manifest.EncodedBytes -and [datetimeoffset]$_.date -ge [datetimeoffset]$Receipt.TimeUtc})
     Assert ($deleted.Count -eq 1) 'Exact historical upgrade deletion not established'
     Assert ([int]$deleted[0].seriesId -eq $sid -and [int64]$deleted[0].id -gt [int64]$oldImports[0].id) 'Upgrade deletion chronology or series identity mismatch'
-    $imports=@($history | Where-Object {$_.eventType -eq 'downloadFolderImported' -and [int]$_.episodeId -eq $eid -and [string]$_.data.fileId -eq [string]$newId -and (Local-Path ([string]$_.data.importedPath)) -ieq $p -and [int64]$_.id -gt [int64]$deleted[0].id -and [datetimeoffset]$_.date -ge [datetimeoffset]$deleted[0].date})
+    $imports=@($history | Where-Object {$_.eventType -eq 'downloadFolderImported' -and [int]$_.episodeId -eq $eid -and [string]$_.data.fileId -eq [string]$newId -and (Historical-Path ([string]$_.data.importedPath)) -ieq $p -and [int64]$_.id -gt [int64]$deleted[0].id -and [datetimeoffset]$_.date -ge [datetimeoffset]$deleted[0].date})
     Assert ($imports.Count -eq 1) 'Current replacement import not established'
     Assert ([int]$imports[0].seriesId -eq $sid -and [int]$current[0].seriesId -eq $sid -and [int]$ep[0].seriesId -eq $sid) 'Replacement series identity mismatch'
     Assert (@($episodes | Where-Object {[int]$_.episodeFileId -eq $newId}).Count -eq 1) 'Multi-episode replacement requires review'
@@ -902,6 +908,10 @@ function Run-WorkerOnce {
     return $true
 }
 function Self-Test {
+    foreach($path in '/data/TV Shows/A/B.mkv','/data/Final/TV Shows/A/B.mkv'){
+        Assert ((Historical-Path $path) -ceq 'F:\Media\Final\TV Shows\A\B.mkv') 'Historical Sonarr path mismatch'
+    }
+    Assert ((Local-Path '/data/TV Shows/A/B.mkv') -ceq 'F:\Media\TV Shows\A\B.mkv') 'Live path was rewritten'
     Assert-WorkerBuild (Join-Path $PSScriptRoot 'Test-HEVCEncoding.ps1') (Join-Path $PSScriptRoot 'Invoke-HEVCCommit.ps1')
     $temp=Join-Path ([IO.Path]::GetTempPath()) ('hevc-unattended-selftest-'+[guid]::NewGuid().ToString('N'))
     New-Item -Path $temp -ItemType Directory | Out-Null
