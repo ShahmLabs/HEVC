@@ -12,3 +12,17 @@
 __pycache__/
 *.pyc
 SCRATCH.md
+*.env
+*.dpapi
+*.key
+*.jks
+*.keystore
+*.pfx
+*.pem
+*.sqlite*
+local.properties
+.gradle/
+build/
+bin/
+obj/
+target/
