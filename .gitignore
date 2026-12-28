@@ -26,3 +26,8 @@ build/
 bin/
 obj/
 target/
+/workers/Configuration/
+/workers/State/
+/workers/Logs/
+/workers/Staging/
+/workers/Rollback/
