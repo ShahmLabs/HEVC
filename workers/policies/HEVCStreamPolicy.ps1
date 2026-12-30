@@ -21,6 +21,22 @@ ExitCodes: Throws on a missing audio fallback
 SideEffects: None
 Recovery: Review track metadata before retrying
 #>
+function Read-HEVCVmaf([string]$Path) {
+    # Read the full report without materializing a PowerShell object for every frame.
+    $stream=[IO.File]::OpenRead($Path)
+    try {
+        $report=[System.Text.Json.JsonDocument]::Parse($stream)
+        try {
+            $rootElement=$report.RootElement
+            $frames=$rootElement.GetProperty('frames').GetArrayLength()
+            $score=$rootElement.GetProperty('pooled_metrics').GetProperty('vmaf').GetProperty('mean').GetDouble()
+            if ($frames -eq 0) { throw 'VMAF report contains no matched frames' }
+            if (![double]::IsFinite($score) -or $score -lt 0 -or $score -gt 100) { throw 'Missing or invalid VMAF score' }
+            [pscustomobject]@{MatchedFrames=$frames;Score=$score}
+        } finally { $report.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 function Get-HEVCMediaProbe([string]$Path) {
     $before=Get-Item -LiteralPath $Path -ErrorAction Stop
     $probe=& ffprobe -v error -threads 1 -show_entries stream=index,codec_type,codec_name,channels:stream_disposition=attached_pic,forced,comment,hearing_impaired,visual_impaired:stream_tags=language,title -of json -i $before.FullName | ConvertFrom-Json -ErrorAction Stop

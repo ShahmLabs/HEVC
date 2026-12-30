@@ -36,6 +36,7 @@ $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $Root='D:\Services\HEVC\Workers'
 . (Join-Path $PSScriptRoot 'HEVCRollbackPolicy.ps1')
+. (Join-Path $PSScriptRoot 'HEVCStreamPolicy.ps1')
 
 $ContainmentModule=Join-Path $Root 'Set-HEVCProcessContainment.ps1'
 if($Mode -in @('Preview','CommitReady','RunOnce','Audit','ReconcileOnly','Expire')) {
@@ -53,8 +54,8 @@ $NewTask='CoordinateEncoding'
 $Installed=Join-Path $Root 'Invoke-HEVCUnattended.ps1'
 $Launcher=Join-Path $Root 'LaunchHEVCUnattended.vbs'
 $Logs=Join-Path 'D:\Services\HEVC' 'Logs\Unattended'
-$ExpectedWorker='3C78B48C65C600F1B24ADD1930EC9BDC23A8D6270BBFB05F32DA66AFBC42D47E'
-$ExpectedCommit='6EB8781AF39AAAFB84CC787FE06A9B2BD081CD44246C3582D92E998BDB2CAD03'
+$ExpectedWorker='EF3CD819C380AB925CFA713B04AF057246E070942F5EE34CC41E6C5DB6725B23'
+$ExpectedCommit='CD17655077FCD4BF10FD86F140F4BE0CCBF76D8B5AF29094F0D937BEFE707425'
 $SonarrBase='http://127.0.0.1:8989/api/v3'
 $SonarrConfig='D:\Docker\Volumes\sonarr\config.xml'
 $script:LogFile=$null
@@ -245,9 +246,9 @@ function Assert-BValidatedRecovery([object]$Record,[System.Collections.IDictiona
     Assert ((Get-Item -LiteralPath $target).Length -eq [int64]$Manifest['EncodedBytes']) 'Encoded byte count mismatch'
     Assert ((SHA ([string]$Manifest['TorrentDownload'])) -eq [string]$Record.SourceSHA256) 'Torrent fingerprint mismatch'
     Assert ([string]$Manifest['TorrentHash'] -ieq [string]$Record.TorrentHash) 'Torrent identity mismatch'
-    $v=Read-BRecoveryJson (Join-Path $Folder 'vmaf.json')
-    Assert (@($v['frames']).Count -eq [int64]$Manifest['MatchedFrames']) 'VMAF frame count mismatch'
-    $score=[double]$v['pooled_metrics']['vmaf']['mean']
+    $v=Read-HEVCVmaf (Join-Path $Folder 'vmaf.json')
+    Assert ($v.MatchedFrames -eq [int64]$Manifest['MatchedFrames']) 'VMAF frame count mismatch'
+    $score=$v.Score
     Assert ([double]::IsFinite($score) -and $score -ge 95 -and [math]::Abs($score-[double]$Manifest['VMAF']) -le 0.001) 'VMAF evidence mismatch'
     # Guarded commit retains independent stream, size, hardlink, Sonarr and hash preflight.
 }

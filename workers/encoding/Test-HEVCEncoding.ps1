@@ -463,12 +463,9 @@ function Invoke-ValidatedEncode($Candidate,$SourceHash,$working,$status,[switch]
         Run-FFmpeg -Arguments $vmafArgs -Log $vmafLog
     } finally { Pop-Location }
     Require (Test-Path -LiteralPath $vmafJsonPath -PathType Leaf) 'VMAF report missing in staging directory'
-    $vmaf = Get-Content -LiteralPath $vmafJsonPath -Raw | ConvertFrom-Json
-    $matchedFrames = @($vmaf.frames).Count
-    Require ($matchedFrames -gt 0) 'VMAF report contains no matched frames'
-    $score = $vmaf.pooled_metrics.vmaf.mean
-    Require (($score -is [double] -or $score -is [long]) -and [double]::IsFinite($score) -and $score -ge 0 -and $score -le 100) 'Missing or invalid VMAF score'
-    $score = [double]$score
+    $vmaf = Read-HEVCVmaf $vmafJsonPath
+    $matchedFrames = $vmaf.MatchedFrames
+    $score = $vmaf.Score
     # A comparison can score well even after truncation. Count decoded frames on both sides.
     foreach ($entry in @(@{ Label='source'; File=$Candidate.Source },@{ Label='output'; File=$target })) {
         Write-Host "VALIDATION: Counting decoded frames - $($entry.Label) (12 threads)"

@@ -759,7 +759,7 @@ try {
     if ($Mode -eq 'Install') {
         Assert ((Get-ScheduledTask -TaskPath '\HomeLab\Media\HEVC\' -TaskName 'ValidateEncoding' -ErrorAction Stop).State -eq 'Disabled') 'HEVC scheduled task must remain Disabled'
         $worker=Join-Path $Root 'Test-HEVCEncoding.ps1'
-        Assert ((Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash -eq '3C78B48C65C600F1B24ADD1930EC9BDC23A8D6270BBFB05F32DA66AFBC42D47E') 'Step 2 installed worker hash does not match; refusing install'
+        Assert ((Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash -eq 'EF3CD819C380AB925CFA713B04AF057246E070942F5EE34CC41E6C5DB6725B23') 'Step 2 installed worker hash does not match; refusing install'
         $dest=Join-Path $Root 'Invoke-HEVCCommit.ps1'
         Assert (-not (Test-Path -LiteralPath $dest)) 'A commit engine is already installed; refusing overwrite'
         SelfTest
