@@ -21,9 +21,7 @@ Dim shell, cmd, rc, fso, log
 
 Set shell = CreateObject("WScript.Shell")
 
-cmd = Chr(34) & "C:\Program Files\PowerShell\7\pwsh.exe" & Chr(34)
-cmd = cmd & " -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "
-cmd = cmd & Chr(34) & "D:\Services\HEVC\Workers\Invoke-HEVCNotificationPoll.ps1" & Chr(34)
+cmd = """D:\Services\HEVC\Workers\HEVCBackgroundSupervisor.exe"" --config ""D:\Services\HEVC\Configuration\Tasks\HEVCDiscordNotifications.xml"""
 
 On Error Resume Next
 

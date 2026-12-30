@@ -15,4 +15,4 @@
 ' SideEffects: May start authorized torrent removal.
 ' Recovery: Inspect the cleanup ledger before another attempt.
 ' Example: Scheduled action for \HomeLab\Media\HEVC\CleanTorrents
-CreateObject("WScript.Shell").Run """C:\Program Files\PowerShell\7\pwsh.exe"" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""D:\Services\HEVC\Workers\Invoke-HEVCIdleCleanup.ps1"" -Mode Apply -MaximumAgeDays 14 -MaxDeletes 2147483647 -AuthorizeTorrentDeletion", 0, True
+WScript.Quit(CreateObject("WScript.Shell").Run("""D:\Services\HEVC\Workers\HEVCBackgroundSupervisor.exe"" --config ""D:\Services\HEVC\Configuration\Tasks\HEVCTorrentCleanup.xml""", 0, True))

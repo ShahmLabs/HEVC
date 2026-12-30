@@ -53,8 +53,8 @@ $NewTask='CoordinateEncoding'
 $Installed=Join-Path $Root 'Invoke-HEVCUnattended.ps1'
 $Launcher=Join-Path $Root 'LaunchHEVCUnattended.vbs'
 $Logs=Join-Path 'D:\Services\HEVC' 'Logs\Unattended'
-$ExpectedWorker='8D7E1D47C1744A987E5895C6BAA877E40F33BB4C21FB1E211C4D3E7F7AC4A8AD'
-$ExpectedCommit='524CDE48417C0A179BECF46F0BC5C27383E37D4341CD95AA2A36D04060626B0C'
+$ExpectedWorker='3C78B48C65C600F1B24ADD1930EC9BDC23A8D6270BBFB05F32DA66AFBC42D47E'
+$ExpectedCommit='6EB8781AF39AAAFB84CC787FE06A9B2BD081CD44246C3582D92E998BDB2CAD03'
 $SonarrBase='http://127.0.0.1:8989/api/v3'
 $SonarrConfig='D:\Docker\Volumes\sonarr\config.xml'
 $script:LogFile=$null
@@ -132,15 +132,11 @@ function Invoke-Child([string]$File,[string[]]$Arguments) {
     $output = [System.Collections.Generic.List[string]]::new()
     $timer = [Diagnostics.Stopwatch]::StartNew()
 
-    $PSNativeCommandUseErrorActionPreference=$false
-    & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $File @Arguments 2>&1 |
-        ForEach-Object {
-            $line = [string]$_
-            Log $line
-            [void]$output.Add($line)
-        }
-
-    $childExit = $LASTEXITCODE
+    $childExit=Invoke-HEVCBackgroundChild $File $Arguments {
+        param($text)
+        Log $text
+        [void]$output.Add($text)
+    }
     $timer.Stop()
 
     Log "CHILD COMPLETE: exit=$childExit duration=$($timer.Elapsed)"
@@ -255,6 +251,63 @@ function Assert-BValidatedRecovery([object]$Record,[System.Collections.IDictiona
     Assert ([double]::IsFinite($score) -and $score -ge 95 -and [math]::Abs($score-[double]$Manifest['VMAF']) -le 0.001) 'VMAF evidence mismatch'
     # Guarded commit retains independent stream, size, hardlink, Sonarr and hash preflight.
 }
+function Move-InterruptedAttempt([string]$Folder,[string]$Source,[string]$Fingerprint) {
+    $root=Split-Path -Parent $StageRoot
+    $archive=Join-Path $root 'RecoveryArchive'
+    RP-Safe $archive $root
+    RP-Safe $Folder $root
+    RP-Safe $Source 'F:\Media\Final'
+    Assert ($Fingerprint -cmatch '^[A-F0-9]{64}$' -and (SHA $Source) -ceq $Fingerprint) 'Interrupted source changed'
+    foreach($file in Get-ChildItem -LiteralPath $Folder -Force -Recurse){
+        Assert (!($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            $file.Name -notin 'Commit.json','Original.mkv','Rejected.mkv','Incoming.mkv') 'Unexpected recovery content'
+    }
+    Assert-MaintenanceBoundary
+    $dest=Join-Path $archive ('Interrupted-'+[guid]::NewGuid().ToString('N'))
+    [IO.Directory]::Move($Folder,$dest)
+    Log "RECOVERY: incomplete attempt moved from $Folder to $dest. Original verified for normal selection."
+}
+
+function Recover-InterruptedEncodes {
+    # Called only with both the coordinator and worker mutexes held.
+    $members=Join-Path $StageRoot 'Members'
+    if(Test-Path -LiteralPath $members){
+        RP-Safe $members $StageRoot
+        foreach($group in Get-ChildItem -LiteralPath $members -Directory -Force){
+            RP-Safe $group.FullName $members
+            $entries=@(Get-ChildItem -LiteralPath $group.FullName -Force)
+            if($group.Name -cnotmatch '^[a-f0-9]{40}$' -or $entries.Count -ne 1 -or
+                !$entries[0].PSIsContainer -or $entries[0].Name -notmatch '^(0|[1-9][0-9]*)$'){continue}
+            $key=$group.Name+'/'+$entries[0].Name
+            $path=Join-Path $entries[0].FullName 'Member.json'
+            RP-Safe $path $members
+            $m=RP-Json $path
+            if(!(Test-HEVCInterrupted $m)){continue}
+            $rollback=Join-Path (Split-Path -Parent $RollbackRoot) "Members\$key"
+            Assert ($m.Member.MemberKey -ceq $key -and !(Test-Path -LiteralPath $rollback)) 'Member transaction requires review'
+            RP-Safe $m.Member.Download 'F:\Media\Torrenting'
+            $links=@(Get-HEVCHardlinks $m.Member.Library)
+            Assert ($links.Count -eq 2 -and $links -contains $m.Member.Download.Substring(2) -and
+                $links -contains $m.Member.Library.Substring(2)) 'Interrupted member links changed'
+            Move-InterruptedAttempt $group.FullName $m.Member.Library $m.SourceSHA256
+        }
+    }
+    if(Test-Path -LiteralPath $StandaloneRoot){
+        RP-Safe $StandaloneRoot (Split-Path -Parent $RollbackRoot)
+        foreach($dir in Get-ChildItem -LiteralPath $StandaloneRoot -Directory){
+            $path=Join-Path $dir.FullName 'Encoding.json'
+            if($dir.Name -notmatch '^[1-9][0-9]*$' -or !(Test-Path -LiteralPath $path) -or
+                (Test-Path -LiteralPath (Join-Path $dir.FullName 'Commit.json'))){continue}
+            RP-Safe $path $StandaloneRoot
+            $m=RP-Json $path
+            if(!(Test-HEVCInterrupted $m)){continue}
+            $row=Get-StandaloneEpisode ([int]$dir.Name)
+            Assert ($row.Library -ieq $m.Source -and $row.SourceSHA256 -ceq $m.SourceSHA256) 'Standalone approval changed'
+            Move-InterruptedAttempt $dir.FullName $m.Source $m.SourceSHA256
+        }
+    }
+}
+
 function Recover-BStarted {
     param([string]$LibraryRoot='F:\Media\Final\TV Shows',[string]$WorkerMutexName='Local\MediaHEVCValidationWorker')
     $guard=[Threading.Mutex]::new($false,$WorkerMutexName)
@@ -262,6 +315,7 @@ function Recover-BStarted {
     try {
         try {$held=$guard.WaitOne(0)} catch [Threading.AbandonedMutexException] {$held=$true}
         Assert $held 'Another unattended coordinator is already running'
+        if($Mode -in 'RunOnce','ReconcileOnly'){Recover-InterruptedEncodes}
         foreach ($record in @((Read-History).Values | Where-Object Status -eq 'STARTED')) {
             Assert-MaintenanceBoundary
             $id=[int]$record.EpisodeFileId
@@ -276,6 +330,14 @@ function Recover-BStarted {
             Assert ($source.StartsWith(([IO.Path]::GetFullPath($LibraryRoot).TrimEnd('\')+'\'),[StringComparison]::OrdinalIgnoreCase)) 'Recovery source outside library'
             Assert ([string]$record.Key -ceq ('{0}|{1}|{2}' -f $id,([string]$record.SourceSHA256).ToUpperInvariant(),$source.ToLowerInvariant())) 'Recovery key mismatch'
             Assert ((SHA $source) -eq [string]$record.SourceSHA256) 'Interrupted source changed; review required'
+            if($null -eq $m -or (Test-HEVCInterrupted $m)){
+                if(Test-Path -LiteralPath $folder){
+                    Assert ($null -ne $m -or !(Get-ChildItem -LiteralPath $folder -Force)) 'Unidentified stage requires review'
+                    Move-InterruptedAttempt $folder $source $record.SourceSHA256
+                }
+                Add-BRecoveryEvent $record 'FAILED_REVIEW_REQUIRED' 'INTERRUPTED_RETRY'
+                continue
+            }
             if ($decision -eq 'VERIFY_VALIDATED') {
                 Assert-BValidatedRecovery $record $m $folder
                 Add-BRecoveryEvent $record 'VALIDATED_STAGED_ONLY' 'Recovered durable terminal manifest; guarded commit preflight still required'
@@ -927,7 +989,9 @@ function Run-WorkerOnce {
 
     $after=Read-History
     $new=@($after.Values | Where-Object {
-        -not $before.ContainsKey([string]$_.Key)
+        -not $before.ContainsKey([string]$_.Key) -or
+            ($before[$_.Key].Status -eq 'FAILED_REVIEW_REQUIRED' -and $before[$_.Key].Detail -ceq 'INTERRUPTED_RETRY' -and
+             $_.TimeUtc -ne $before[$_.Key].TimeUtc)
     })
 
     Assert ($new.Count -le 1) 'Unexpected multiple new history keys after a worker cycle'
@@ -987,6 +1051,12 @@ function Run-WorkerOnce {
     return $true
 }
 function Self-Test {
+    Assert (Test-HEVCInterrupted @{Status='RUNNING'}) 'Orphaned run not recognized'
+    Assert (Test-HEVCInterrupted @{Status='FAILED_REVIEW_REQUIRED';Error='FFmpeg failed with exit code -1. Log: Encode.log'}) 'Force stop not recognized'
+    foreach($status in 'STAGED_ONLY','VALIDATED_STAGED_ONLY','KEEP_ORIGINAL','COMMITTED'){
+        Assert (!(Test-HEVCInterrupted @{Status=$status})) 'Completed work must not be retried'
+    }
+    Assert (!(Test-HEVCInterrupted @{Status='FAILED_REVIEW_REQUIRED';Error='FFmpeg failed with exit code 1. Log: Encode.log'})) 'Normal failure treated as interruption'
     foreach($path in '/data/TV Shows/A/B.mkv','/data/Final/TV Shows/A/B.mkv'){
         Assert ((Historical-Path $path) -ceq 'F:\Media\Final\TV Shows\A\B.mkv') 'Historical Sonarr path mismatch'
     }
@@ -1029,7 +1099,6 @@ function Self-Test {
 function Install-BackgroundTask {
     Assert ($AuthorizeLibraryReplacement.IsPresent) 'Task installation requires -AuthorizeLibraryReplacement'
     Assert ((Get-Content -LiteralPath $PSCommandPath -Raw).Length -gt 10000) 'Installer source is unexpectedly small'
-    $pwsh=(Get-Command pwsh -ErrorAction Stop).Source
     New-Item -Path $Root -ItemType Directory -Force | Out-Null
     if (Test-Path -LiteralPath $Installed) {
         $old=SHA $Installed
@@ -1042,16 +1111,15 @@ function Install-BackgroundTask {
         Copy-Item -LiteralPath $PSCommandPath -Destination $Installed -Force
     }
     Assert ((SHA $Installed) -eq (SHA $PSCommandPath)) 'Deployed controller hash mismatch'
-    # Direct PowerShell root process. Its Job Object lease contains every descendant.
-    $arguments='-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$Installed+'" -Mode RunOnce -MaxCycles 0 -AuthorizeLibraryReplacement'
-    $action=New-ScheduledTaskAction -Execute $pwsh -Argument $arguments
+    $arguments='-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$Installed+'" -Mode RunOnce -MaxCycles 0 -AuthorizeLibraryReplacement'
+    $action=New-HEVCBackgroundAction $arguments
     $triggers=@(0,6,12,18 | ForEach-Object {New-ScheduledTaskTrigger -Daily -At ((Get-Date).Date.AddHours($_))})
     $principal=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
     $settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable
     Register-ScheduledTask -TaskPath '\HomeLab\Media\HEVC\' -TaskName $NewTask -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force | Out-Null
     Disable-ScheduledTask -TaskPath '\HomeLab\Media\HEVC\' -TaskName $NewTask | Out-Null
-    Log "TASK INSTALLED: $NewTask 00:00/06:00/12:00/18:00, direct hidden PowerShell root, while signed in"
-    Log "TASK action: $pwsh $arguments"
+    Log "TASK INSTALLED: $NewTask 00:00/06:00/12:00/18:00, no-console launcher, while signed in"
+    Log "TASK action: $($action.Execute) $arguments"
     Log "Original task $OldTask remains Disabled; new coordinator task also remains Disabled pending separate approval"
 }
 try {

@@ -35,8 +35,8 @@ $Journal=Join-Path 'D:\Services\HEVC' 'State\ProcessingHistory.jsonl'
 $StageRoot='F:\Media\HEVC\Staging'
 $Destination=Join-Path $Root 'Invoke-HEVCCoordinator.ps1'
 $TaskName='ValidateEncoding'
-$ExpectedWorkerHash='8D7E1D47C1744A987E5895C6BAA877E40F33BB4C21FB1E211C4D3E7F7AC4A8AD'
-$ExpectedCommitHash='524CDE48417C0A179BECF46F0BC5C27383E37D4341CD95AA2A36D04060626B0C'
+$ExpectedWorkerHash='3C78B48C65C600F1B24ADD1930EC9BDC23A8D6270BBFB05F32DA66AFBC42D47E'
+$ExpectedCommitHash='6EB8781AF39AAAFB84CC787FE06A9B2BD081CD44246C3582D92E998BDB2CAD03'
 function Assert([bool]$Condition,[string]$Message) { if (-not $Condition) { throw $Message } }
 function Hash([string]$File) { return (Get-FileHash -LiteralPath $File -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant() }
 function Read-History([string]$Path) {
@@ -90,8 +90,9 @@ function Check-Prerequisites {
     Assert ($active.Count -eq 0) 'HEVC worker, commit, or coordinator process already running'
 }
 function Run-Checked([string]$File,[string[]]$Arguments) {
-    & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $File @Arguments
-    Assert ($LASTEXITCODE -eq 0) "Command failed (exit $LASTEXITCODE): $File"
+    . (Join-Path $PSScriptRoot 'Set-HEVCProcessContainment.ps1')
+    $code=Invoke-HEVCBackgroundChild $File $Arguments {param($line) Write-Host $line}
+    Assert ($code -eq 0) "Command failed (exit $code): $File"
 }
 # Self-test avoids production media, APIs, credentials, and journal modifications.
 function Invoke-SelfTest {

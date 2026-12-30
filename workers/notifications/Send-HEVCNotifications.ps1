@@ -665,14 +665,10 @@ function Install-Task {
     Require (Test-Path -LiteralPath $StatePath -PathType Leaf) 'Initialize baseline before scheduling'
     Assert-Sender
     Require (Test-ConfiguredDestination) 'Configure the hevc-status Discord destination before installing task.'
-    $pwsh=(Get-Command pwsh -ErrorAction Stop).Source
     if(Test-Path -LiteralPath $Installed -PathType Leaf){Copy-Item -LiteralPath $Installed -Destination ($Installed+'.bak-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))}
     if(-not [string]::Equals($PSCommandPath,$Installed,[StringComparison]::OrdinalIgnoreCase)){Copy-Item -LiteralPath $PSCommandPath -Destination $Installed -Force}
     Require ((Get-FileHash -LiteralPath $Installed).Hash -eq (Get-FileHash -LiteralPath $PSCommandPath).Hash) 'Deployed notifier mismatch'
-    $command='"'+$pwsh+'" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$Installed+'" -Mode Run'
-    $vbs='CreateObject("WScript.Shell").Run "'+$command.Replace('"','""')+'", 0, True'
-    [IO.File]::WriteAllText($Launcher,$vbs,[Text.Encoding]::ASCII)
-    $action=New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\wscript.exe" -Argument ('//B //Nologo "'+$Launcher+'"')
+    $action=New-ScheduledTaskAction -Execute 'D:\Services\HEVC\Workers\HEVCBackgroundSupervisor.exe' -Argument '--config "D:\Services\HEVC\Configuration\Tasks\HEVCDiscordNotifications.xml"'
     $trigger=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
     $principal=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
     $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::FromMinutes(4))

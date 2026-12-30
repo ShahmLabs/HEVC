@@ -15,4 +15,4 @@
 ' SideEffects: Creates staged encodes, hashes and reports.
 ' Recovery: Keep the source intact and repeat validation after resolving errors.
 ' Example: Scheduled action for \HomeLab\Media\HEVC\ValidateEncoding
-CreateObject("WScript.Shell").Run """C:\Program Files\PowerShell\7\pwsh.exe"" -NoProfile -ExecutionPolicy Bypass -File ""D:\Services\HEVC\Workers\Test-HEVCEncoding.ps1"" -Mode RunOnce", 0, True
+WScript.Quit(CreateObject("WScript.Shell").Run("""D:\Services\HEVC\Workers\HEVCBackgroundSupervisor.exe"" --config ""D:\Services\HEVC\Configuration\Tasks\HEVCValidationWorker.xml""", 0, True))

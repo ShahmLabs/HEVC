@@ -314,9 +314,8 @@ if($Mode -eq 'InstallTask'){
     try {
         Copy-Item -LiteralPath $PSCommandPath -Destination $Installed -ErrorAction Stop
         Need ((SHA $Installed) -eq (SHA $PSCommandPath)) 'Installed script copy differs'
-        $pwsh=(Get-Command pwsh.exe -ErrorAction Stop).Source
-        $arguments='-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$Installed+'" -Mode Apply -ConfirmDeletion'
-        $action=New-ScheduledTaskAction -Execute $pwsh -Argument $arguments
+        $arguments='-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$Installed+'" -Mode Apply -ConfirmDeletion'
+        $action=New-HEVCBackgroundAction $arguments
         $trigger=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(10) -RepetitionInterval (New-TimeSpan -Minutes 30)
         $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 2) -StartWhenAvailable
         $principal=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
@@ -332,8 +331,12 @@ if($Mode -eq 'InstallTask'){
 if($Mode -eq 'VerifyTask'){
     $task=Get-ScheduledTask -TaskPath '\HomeLab\Media\HEVC\' -TaskName $TaskName -ErrorAction Stop
     Need (Test-Path -LiteralPath $Installed -PathType Leaf) 'Installed retention script missing'
-    $action=@($task.Actions | Where-Object { [string]$_.Execute -match '(?i)pwsh\.exe$' -and [string]$_.Arguments -match [regex]::Escape($Installed) -and [string]$_.Arguments -match '-Mode Apply -ConfirmDeletion' })
-    Need ($action.Count -eq 1) 'Task does not use the direct hidden PowerShell containment root action'
+    $action=@($task.Actions | Where-Object {
+        ($_.Execute -eq "$Root\HEVCBackgroundSupervisor.exe" -and $_.Arguments -eq '--config "D:\Services\HEVC\Configuration\Tasks\HEVCStagingRetention.xml"') -or
+        ($_.Execute -eq 'C:\Program Files\Python313\pythonw.exe' -and $_.Arguments.Contains('s.CREATE_NO_WINDOW') -and
+            $_.Arguments.EndsWith('"' + $Installed + '" -Mode Apply -ConfirmDeletion'))
+    })
+    Need ($action.Count -eq 1) 'Expected a no-console retention action'
     Need ($task.State -ne 'Disabled') 'Task is disabled'
     $task | Select-Object TaskName,State
     Get-ScheduledTaskInfo -TaskPath '\HomeLab\Media\HEVC\' -TaskName $TaskName | Select-Object NextRunTime,LastRunTime,LastTaskResult

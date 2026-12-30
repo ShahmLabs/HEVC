@@ -360,7 +360,9 @@ function Read-ProcessingHistory {
                 catch { throw "Corrupt processing journal at line $lineNumber. Refusing to encode: $($_.Exception.Message)" }
                 Require (-not [string]::IsNullOrWhiteSpace([string]$record.Key)) "Journal missing key at line $lineNumber"
                 Require ([string]$record.Status -in @('STARTED','VALIDATED_STAGED_ONLY','FAILED_REVIEW_REQUIRED','COMMITTED')) "Unknown journal status at line $lineNumber"
-                $latest[[string]$record.Key] = $record
+                if($record.Status -eq 'FAILED_REVIEW_REQUIRED' -and $record.Detail -ceq 'INTERRUPTED_RETRY'){
+                    $null=$latest.Remove([string]$record.Key)
+                }else{$latest[[string]$record.Key] = $record}
             }
         } finally { $reader.Dispose() }
     } finally { $stream.Dispose() }
@@ -411,6 +413,7 @@ function Initialize-HEVCStage([object]$Candidate,[string]$SourceHash,[string]$Hi
 function Complete-HEVCStage([object]$Candidate,[string]$SourceHash,[string]$HistoryKey,[string]$Path,[object]$Manifest) {
     # Never publish terminal journal success before the complete terminal manifest is visible.
     Write-HEVCAtomicManifest -Path $Path -Data $Manifest
+    if(Test-HEVCInterrupted $Manifest){return}
     Write-ProcessingEvent -Key $HistoryKey -Candidate $Candidate -SourceHash $SourceHash -State ([string]$Manifest.Status) -Detail ([string]$Manifest.Error)
 }
 function Invoke-ValidatedEncode($Candidate,$SourceHash,$working,$status,[switch]$Standalone) {
@@ -766,15 +769,14 @@ function Invoke-Run([switch]$PreviewOnly) {
 }
 function Install-Worker {
     Require (Test-Path -LiteralPath $CredentialPath -PathType Leaf) 'Run -Mode Configure first to save qBittorrent credentials securely'
-    $pwsh = (Get-Command pwsh -ErrorAction Stop).Source
     New-Item -ItemType Directory -Path $Root -Force | Out-Null
     New-Item -ItemType Directory -Path $ReportRoot -Force | Out-Null
     New-Item -ItemType Directory -Path $StageRoot -Force | Out-Null
     if (-not [string]::Equals([IO.Path]::GetFullPath($PSCommandPath),[IO.Path]::GetFullPath($InstalledScript),[StringComparison]::OrdinalIgnoreCase)) {
         Copy-Item -LiteralPath $PSCommandPath -Destination $InstalledScript -Force
     }
-    $arguments = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$InstalledScript+'" -Mode RunOnce'
-    $action = New-ScheduledTaskAction -Execute $pwsh -Argument $arguments
+    $arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$InstalledScript+'" -Mode RunOnce'
+    $action = New-HEVCBackgroundAction $arguments
     $triggers = @(0,6,12,18 | ForEach-Object { New-ScheduledTaskTrigger -Daily -At ((Get-Date).Date.AddHours($_)) })
     $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 5) -MultipleInstances IgnoreNew -StartWhenAvailable

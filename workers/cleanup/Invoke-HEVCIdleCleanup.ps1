@@ -100,8 +100,7 @@ while($true) {
         continue
     }
     Say 'IDLE: starting V3 cleanup with existing integrity checks'
-    & (Get-Command pwsh -ErrorAction Stop).Source -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $worker -Mode Apply -MaximumAgeDays $MaximumAgeDays -MaxDeletes $MaxDeletes -AuthorizeTorrentDeletion
-    $result=$LASTEXITCODE
+    $result=Invoke-HEVCBackgroundChild $worker @('-Mode','Apply','-MaximumAgeDays',$MaximumAgeDays,'-MaxDeletes',$MaxDeletes,'-AuthorizeTorrentDeletion') {param($line) Write-Host $line}
     if($result -eq 75) {
         Say 'DEFERRED: encoder started at worker lock boundary, returning to idle checks'
         $wasDeferred=$true

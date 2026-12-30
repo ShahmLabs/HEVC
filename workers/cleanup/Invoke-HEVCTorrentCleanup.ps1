@@ -946,14 +946,13 @@ function SelfTest {
 }
 function InstallTask {
     Require $AuthorizeTorrentDeletion.IsPresent 'Installation requires -AuthorizeTorrentDeletion'
-    $pwsh=(Get-Command pwsh -ErrorAction Stop).Source
     if(Test-Path -LiteralPath $Installed -PathType Leaf){Copy-Item -LiteralPath $Installed -Destination ($Installed+'.bak-'+(Get-Date -Format 'yyyyMMdd-HHmmss')) -ErrorAction Stop}
     if(-not (Same $PSCommandPath $Installed)){Copy-Item -LiteralPath $PSCommandPath -Destination $Installed -Force}
     Require ((Hash $Installed) -eq (Hash $PSCommandPath)) 'Installed cleanup script hash mismatch'
     $idleWrapper=Join-Path $Root 'Invoke-HEVCIdleCleanup.ps1'
     Require (Test-Path -LiteralPath $idleWrapper -PathType Leaf) 'Idle-aware cleanup wrapper missing; refusing to install direct destructive worker task'
-    $arguments='-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$idleWrapper+'" -Mode Apply -MaximumAgeDays '+$MaximumAgeDays+' -MaxDeletes '+$MaxDeletes+' -AuthorizeTorrentDeletion'
-    $action=New-ScheduledTaskAction -Execute $pwsh -Argument $arguments
+    $arguments='-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$idleWrapper+'" -Mode Apply -MaximumAgeDays '+$MaximumAgeDays+' -MaxDeletes '+$MaxDeletes+' -AuthorizeTorrentDeletion'
+    $action=New-HEVCBackgroundAction $arguments
     # Deliberately offset from encode schedule to minimize collisions; lock prevents overlap.
     $triggers=@(3,15 | ForEach-Object {New-ScheduledTaskTrigger -Daily -At ((Get-Date).Date.AddHours($_).AddMinutes(30))})
     $principal=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited

@@ -15,4 +15,4 @@
 ' SideEffects: Authorized runs can replace library media.
 ' Recovery: Reconcile pending transactions against rollback records.
 ' Example: Scheduled action for \HomeLab\Media\HEVC\CoordinateEncoding
-WScript.Quit(CreateObject("WScript.Shell").Run("""C:\Program Files\PowerShell\7\pwsh.exe"" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""D:\Services\HEVC\Workers\Invoke-HEVCUnattended.ps1"" -Mode RunOnce -MaxCycles 0 -AuthorizeLibraryReplacement", 0, True))
+WScript.Quit(CreateObject("WScript.Shell").Run("""D:\Services\HEVC\Workers\HEVCBackgroundSupervisor.exe"" --config ""D:\Services\HEVC\Configuration\Tasks\HEVCUnattendedCoordinator.xml""", 0, True))

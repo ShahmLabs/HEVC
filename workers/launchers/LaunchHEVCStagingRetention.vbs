@@ -15,6 +15,4 @@
 ' SideEffects: Confirmed apply mode can delete staging files.
 ' Recovery: Recover from verified rollback media and the retirement ledger.
 ' Example: Scheduled action for \HomeLab\Media\HEVC\MaintainStaging
-Set sh = CreateObject("WScript.Shell")
-cmd = "pwsh.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " & Chr(34) & "D:\Services\HEVC\Workers\Invoke-HEVCStagingRetention.ps1" & Chr(34) & " -Mode Apply -ConfirmDeletion"
-WScript.Quit sh.Run(cmd, 0, True)
+WScript.Quit(CreateObject("WScript.Shell").Run("""D:\Services\HEVC\Workers\HEVCBackgroundSupervisor.exe"" --config ""D:\Services\HEVC\Configuration\Tasks\HEVCStagingRetention.xml""", 0, True))

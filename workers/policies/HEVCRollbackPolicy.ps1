@@ -78,6 +78,12 @@ function Get-StandaloneEpisode([int]$Id) {
     return $row
 }
 
+function Test-HEVCInterrupted($Record) {
+    # Only pre-commit attempts, never a normal FFmpeg error or a quality rejection.
+    return ($Record.Status -ceq 'RUNNING' -or ($Record.Status -ceq 'FAILED_REVIEW_REQUIRED' -and
+        $Record.Error -cmatch '^FFmpeg failed with exit code (-1|-1073741510|4294967295|3221225786)\. Log: '))
+}
+
 function Test-HEVCRejection($Manifest) {
     if ($Manifest.Status -cne 'FAILED_REVIEW_REQUIRED') {return $false}
     if ($Manifest.Error -cmatch '^Savings less than 10 percent: (-?[0-9]+(?:\.[0-9]+)?)%$') {
@@ -241,6 +247,14 @@ function RP-Expired($Receipt,[datetimeoffset]$Now) {
     return Test-PlacementExpiry $Receipt $Now
 }
 
+function New-HEVCBackgroundAction([string]$Arguments) {
+    # pythonw has no console. CREATE_NO_WINDOW applies before PowerShell starts.
+    $hostExe='C:\Program Files\Python313\pythonw.exe'
+    RP-Require (Test-Path -LiteralPath $hostExe -PathType Leaf) 'No-console launcher missing'
+    $prefix='-I -S -B -c "import sys,subprocess as s;sys.exit(s.call(sys.argv[1:],creationflags=s.CREATE_NO_WINDOW))" "C:\Program Files\PowerShell\7\pwsh.exe" '
+    New-ScheduledTaskAction -Execute $hostExe -Argument ($prefix+$Arguments)
+}
+
 function Register-HEVCExpiry([string]$Key,[datetimeoffset]$PlacedUtc) {
     RP-Require ($Key -cmatch '\A((?:local-)?[1-9][0-9]*|[a-f0-9]{40}/[0-9]+)\z') 'Invalid expiry key'
     $due=$PlacedUtc.AddHours(72).LocalDateTime
@@ -250,8 +264,8 @@ function Register-HEVCExpiry([string]$Key,[datetimeoffset]$PlacedUtc) {
     $trigger.EndBoundary=$due.AddDays(2).ToString('s')
     $settings=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 144 -RestartInterval (New-TimeSpan -Minutes 5) -DeleteExpiredTaskAfter (New-TimeSpan -Hours 1)
     $script=Join-Path $PSScriptRoot 'Invoke-HEVCUnattended.ps1'
-    $argsLine='-NoProfile -NonInteractive -WindowStyle Hidden -File "'+$script+'" -Mode Expire -ExpiryKey '+$Key+' -AuthorizeLibraryReplacement'
-    $action=New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'pwsh.exe') -Argument $argsLine
+    $argsLine='-NoProfile -NonInteractive -File "'+$script+'" -Mode Expire -ExpiryKey '+$Key+' -AuthorizeLibraryReplacement'
+    $action=New-HEVCBackgroundAction $argsLine
     $principal=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -Principal $principal -TaskPath '\HomeLab\Media\HEVC\' -TaskName ('Retire-'+$Key.Replace('/','-')) -Trigger $trigger -Settings $settings -Action $action -ErrorAction Stop | Out-Null
 }

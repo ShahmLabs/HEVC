@@ -27,6 +27,25 @@ Recovery: Restart through the designated worker launcher.
 # The returned lease is intentionally held for the lifetime of the PowerShell
 # process. Do not dispose it while child processes may still be active.
 
+function Invoke-HEVCBackgroundChild([string]$File,[string[]]$Arguments,[scriptblock]$OnLine) {
+    $info=[Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
+    $info.UseShellExecute=$false
+    $info.CreateNoWindow=$true
+    $info.RedirectStandardOutput=$true
+    $info.RedirectStandardError=$true
+    foreach($arg in @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$File)+$Arguments){
+        $info.ArgumentList.Add($arg)
+    }
+    $child=[Diagnostics.Process]::Start($info)
+    try {
+        $errors=$child.StandardError.ReadToEndAsync()
+        while($null -ne ($line=$child.StandardOutput.ReadLine())){& $OnLine $line}
+        $child.WaitForExit()
+        foreach($line in ($errors.GetAwaiter().GetResult() -split '\r?\n')){if($line){& $OnLine $line}}
+        return $child.ExitCode
+    } finally {$child.Dispose()}
+}
+
 function Test-HEVCMemoryAvailable {
     # Reserve an additional 2 GiB of headroom before admitting another encode.
     $available=[long](Get-CimInstance Win32_OperatingSystem -Property FreePhysicalMemory -ErrorAction Stop).FreePhysicalMemory * 1KB
