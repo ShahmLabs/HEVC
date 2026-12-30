@@ -12,6 +12,7 @@ Maintainer: HomeLab
 Execution: Operator invocation
 Trigger: Operator invocation
 Parameters: [ValidateSet('Preview','Commit','VerifyMember','RetireMember','SelfTest','Install')][string]$Mode='Preview', [int]$EpisodeFileId=0, [switch]$AllowCommit
+    StandaloneId selects an approved, single-link Sonarr file for preview, commit, verification or retirement.
     MemberKey defaults to unset. Use a hash/index instead of EpisodeFileId for a staged member. VerifyMember and RetireMember are read-only unless AllowCommit is set.
 Dependencies: PowerShell 7, Sonarr, ffprobe. Member commits also use Radarr, Get-MediaQueue.ps1 and Export-HEVCRemux.ps1.
 Permissions: HEVC operator with access to the configured media and worker paths
@@ -28,8 +29,10 @@ param(
     [ValidateSet('Preview','Commit','VerifyMember','RetireMember','SelfTest','Install')][string]$Mode='Preview',
     [int]$EpisodeFileId=0,
     [ValidatePattern('\A[0-9a-fA-F]{40}/(0|[1-9][0-9]*)\z')][string]$MemberKey,
-    [switch]$AllowCommit
+    [switch]$AllowCommit,
+    [ValidateRange(1,2147483647)][int]$StandaloneId
 )
+if($StandaloneId -and ($EpisodeFileId -or $MemberKey -or $Mode -notin 'Preview','Commit','VerifyMember','RetireMember')){throw 'Invalid standalone mode'}
 $ErrorActionPreference='Stop'
 if($MemberKey -and ($EpisodeFileId -ne 0 -or $Mode -notin 'Preview','Commit','VerifyMember','RetireMember')){throw 'MemberKey requires a member mode without EpisodeFileId'}
 $ProgressPreference='SilentlyContinue'
@@ -40,7 +43,7 @@ $SonarrConfig='D:\Docker\Volumes\sonarr\config.xml'
 $Root='D:\Services\HEVC\Workers'
 . (Join-Path $PSScriptRoot 'HEVCRollbackPolicy.ps1')
 
-if($Mode -in 'VerifyMember','RetireMember' -and !$MemberKey){throw 'Member verification or retirement requires MemberKey'}
+if($Mode -in 'VerifyMember','RetireMember' -and !$MemberKey -and !$StandaloneId){throw 'Member verification or retirement requires MemberKey'}
 if($Mode -in @('Preview','Commit','VerifyMember','RetireMember')) {
     $containmentModule=Join-Path $Root 'Set-HEVCProcessContainment.ps1'
     if(-not (Test-Path -LiteralPath $containmentModule -PathType Leaf)){throw 'HEVC process-containment module missing. Refusing to launch ffprobe.'}
@@ -75,8 +78,8 @@ function Assert-CopiedStreams([string]$Original,[string]$Encoded) {
     Assert ((Get-CopiedStreamHashes $Original) -ceq (Get-CopiedStreamHashes $Encoded)) 'Retained stream content changed'
 }
 
-function StreamsMatch($Old,$New) {
-    $a=@(Get-HEVCStreams $Old); $b=@($New.streams)
+function StreamsMatch($Old,$New,[switch]$Standalone) {
+    $a=@(Get-HEVCStreams $Old -ForComparison:$Standalone); $b=@($New.streams)
     Assert ($a.Count -eq $b.Count) "Stream counts differ: $($a.Count) vs $($b.Count)"
     for($i=0;$i -lt $a.Count;$i++) {
         Assert ([string]$a[$i].codec_type -ceq [string]$b[$i].codec_type) "Stream type differs: $i"
@@ -203,7 +206,7 @@ function WriteReceipt([string]$Path,[object]$Data) {
         [IO.File]::Move($temp,$Path,$true)
     } finally {if ([IO.File]::Exists($temp)) {[IO.File]::Delete($temp)}}
 }
-function ReplaceTransaction([string]$Library,[string]$Encoded,[string]$Backup,[string]$OriginalHash,[string]$EncodedHash,[string]$Torrent,[string]$Rejected,[string]$Incoming) {
+function ReplaceTransaction([string]$Library,[string]$Encoded,[string]$Backup,[string]$OriginalHash,[string]$EncodedHash,[string]$Torrent,[string]$Rejected,[string]$Incoming,[switch]$Standalone) {
     foreach($destination in $Incoming,$Backup,$Rejected) {
         Assert (!(Test-Path -LiteralPath $destination)) 'Replacement destination is already occupied'
     }
@@ -214,13 +217,15 @@ function ReplaceTransaction([string]$Library,[string]$Encoded,[string]$Backup,[s
         $copied=$true
         Assert ((Hash $Incoming) -eq $EncodedHash) 'Incoming hash mismatch'
         Assert ((Hash $Library) -eq $OriginalHash) 'Source changed before commit'
-        Assert ((Hash $Torrent) -eq $OriginalHash) 'Torrent changed before commit'
+        if($Standalone){
+            Assert (!$Torrent -and @(Hardlinks $Library).Count -eq 1) 'Standalone file is shared'
+        }else{Assert ((Hash $Torrent) -eq $OriginalHash) 'Torrent changed before commit'}
         [IO.File]::Replace($Incoming,$Library,$Backup,$true)
         $placedUtc=[datetime]::UtcNow.ToString('o')
         $replaced=$true
         Assert ((Hash $Library) -eq $EncodedHash) 'Library SHA256 mismatch after commit'
         Assert ((Hash $Backup) -eq $OriginalHash) 'Rollback backup SHA256 mismatch'
-        Assert ((Hash $Torrent) -eq $OriginalHash) 'Torrent SHA256 changed after commit'
+        if(!$Standalone){Assert ((Hash $Torrent) -eq $OriginalHash) 'Torrent SHA256 changed after commit'}
         return [pscustomobject]@{Status='COMMITTED';Backup=$Backup;PlacedUtc=$placedUtc}
     } catch {
         $problem=$_.Exception.Message
@@ -234,7 +239,7 @@ function ReplaceTransaction([string]$Library,[string]$Encoded,[string]$Backup,[s
                         [IO.File]::Replace($Backup,$Library,$Rejected,$true)
                     }
                     Assert ((Hash $Library) -eq $OriginalHash) 'Rollback could not restore original hash'
-                    Assert ((Hash $Torrent) -eq $OriginalHash) 'Torrent changed during rollback'
+                    if(!$Standalone){Assert ((Hash $Torrent) -eq $OriginalHash) 'Torrent changed during rollback'}
                     throw "COMMIT FAILED, ROLLBACK VERIFIED: $problem"
                 } catch {
                     if ($_.Exception.Message -like 'COMMIT FAILED, ROLLBACK VERIFIED:*') {throw}
@@ -314,6 +319,77 @@ function Test-MemberOutput($Manifest,$Row,[string]$Work) {
         Assert ($check.Removed -eq $removed -and $check.Path -ieq $expected) 'Remux evidence mismatch'
     }
     Assert (@(Get-HEVCMissingTracks $before (Probe $expected)).Count -eq 0) 'Protected tracks missing'
+}
+
+function Invoke-StandaloneCommit([int]$Id) {
+    Assert ($Mode -eq 'Preview' -or $AllowCommit.IsPresent) 'Standalone operation requires authorization'
+    $dir=Join-Path $StandaloneRoot $Id
+    $stage=Join-Path $dir 'Encoding.json'
+    $path=Join-Path $dir 'Commit.json'
+    $backup=Join-Path $dir 'Original.mkv'
+    $output=Join-Path $dir 'validated.hevc.mkv'
+    RP-Safe $stage 'F:\Media\HEVC'
+    $stageHash=Hash $stage
+    $m=RP-Json $stage
+    $row=Get-StandaloneEpisode $Id
+    $library=$row.Library
+    Assert ($m.Status -ceq 'VALIDATED_STAGED_ONLY' -and $m.Source -ieq $library -and
+        $m.OriginalSHA256 -ceq $row.SourceSHA256 -and $m.EncodedFile -ieq $output -and
+        $m.ValidationMethod -ceq 'frame-index-aligned-full-video' -and $m.MatchedFrames -gt 0 -and
+        [double]$m.VMAF -ge 95 -and [double]$m.VMAF -le 100) 'Standalone validation missing or changed'
+    if($Mode -in 'VerifyMember','RetireMember'){
+        RP-Safe $path $dir
+        $receiptHash=Hash $path
+        $r=RP-Json $path
+        Assert ($r.Status -in 'LIBRARY_VERIFIED','AWAITING_LIBRARY_VERIFICATION' -and
+            $r.StageSHA256 -ceq $stageHash -and $r.OutputHash -ceq $m.EncodedSHA256 -and
+            $r.OriginalHash -ceq $row.SourceSHA256 -and $r.Backup -ieq $backup -and
+            $r.Member.ArrOwnerId -eq $row.ArrOwnerId -and $r.Member.Library -ieq $library -and
+            $r.Member.JellyfinId -eq $row.JellyfinId -and $row.JellyfinCodec -eq 'hevc' -and
+            (Hash $library) -ceq $r.OutputHash -and $r.PlacedUtc) 'Standalone replacement not verified in library'
+        if($r.Retirement -and $r.Retirement.State -eq 'CONFIRMED' -and !(Test-Path -LiteralPath $backup)){return}
+        RP-Safe $backup $dir
+        Assert (@(Hardlinks $backup).Count -eq 1 -and (Hash $backup) -ceq $r.OriginalHash -and
+            (Hash $path) -ceq $receiptHash -and !$r.Retirement) 'Standalone backup or receipt changed'
+        if($r.Status -eq 'AWAITING_LIBRARY_VERIFICATION'){
+            $r.Status='LIBRARY_VERIFIED'
+            $r | Add-Member -NotePropertyName LibraryVerifiedUtc -NotePropertyValue ([datetime]::UtcNow.ToString('o'))
+            WriteReceipt $path $r
+        }
+        if($Mode -eq 'VerifyMember'){return}
+        Assert (Test-MemberExpiry $r ([datetimeoffset]::UtcNow)) 'Standalone backup is not due'
+        Assert-CopiedStreams $backup $library
+        Assert ((Hash $library) -ceq $r.OutputHash -and (Hash $backup) -ceq $r.OriginalHash) 'Files changed before expiry'
+        Assert (!(Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) 'Maintenance requested'
+        $r | Add-Member -NotePropertyName Retirement -NotePropertyValue ([ordered]@{State='PREPARED'})
+        WriteReceipt $path $r
+        [IO.File]::Delete($backup)
+        $r.Retirement.State='CONFIRMED'
+        $r.Retirement.ConfirmedUtc=[datetime]::UtcNow.ToString('o')
+        WriteReceipt $path $r
+        return
+    }
+    RP-Safe $output $dir
+    Assert (!(Test-Path -LiteralPath $path) -and $row.JellyfinCodec -ne 'hevc' -and
+        @(Hardlinks $output).Count -eq 1 -and (Hash $library) -ceq $row.SourceSHA256 -and
+        (Hash $output) -ceq $m.EncodedSHA256 -and (Get-Item -LiteralPath $output).Length -eq $m.EncodedBytes -and
+        $m.EncodedBytes -gt 0 -and [decimal]$m.EncodedBytes -le 0.90d*[decimal]$row.Bytes) 'Standalone preflight failed'
+    StreamsMatch (Probe $library) (Probe $output) -Standalone
+    Assert-CopiedStreams $library $output
+    Assert ((RP-Bytes)+[long]$row.Bytes+1MB -le 15GB -and (Get-PSDrive F).Free -gt ($m.EncodedBytes+1GB)) 'Insufficient rollback reserve'
+    if($Mode -eq 'Preview'){return}
+    Assert ((Hash $stage) -ceq $stageHash -and !(Test-Path -LiteralPath 'D:\Services\HEVC\State\MaintenanceDrain.request.json')) 'Stage changed or maintenance requested'
+    $r=[ordered]@{Status='PREPARED';Member=$row;StageSHA256=$stageHash;Action='Use encode';Backup=$backup;
+        OriginalHash=$row.SourceSHA256;OutputHash=$m.EncodedSHA256;TimeUtc=[datetime]::UtcNow.ToString('o')}
+    WriteReceipt $path $r
+    $result=ReplaceTransaction $library $output $backup $r.OriginalHash $r.OutputHash '' (Join-Path $dir 'Rejected.mkv') (Join-Path $dir 'Incoming.mkv') -Standalone
+    $r.PlacedUtc=$result.PlacedUtc
+    $r.Status='AWAITING_LIBRARY_VERIFICATION'
+    WriteReceipt $path $r
+    Register-HEVCExpiry "local-$Id" $r.PlacedUtc
+    Assert ((Hash $output) -ceq $r.OutputHash -and (Hash $library) -ceq $r.OutputHash) 'Standalone output changed'
+    [IO.File]::Delete($output)
+    Request-MemberScan (RP-Json $path) $path (Hash $path)
 }
 
 function Invoke-MemberCommit([string]$Key) {
@@ -683,7 +759,7 @@ try {
     if ($Mode -eq 'Install') {
         Assert ((Get-ScheduledTask -TaskPath '\HomeLab\Media\HEVC\' -TaskName 'ValidateEncoding' -ErrorAction Stop).State -eq 'Disabled') 'HEVC scheduled task must remain Disabled'
         $worker=Join-Path $Root 'Test-HEVCEncoding.ps1'
-        Assert ((Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash -eq 'EE0990F9EEB9E444E0EB53987EE1767CC1B592E831BC73ACCEB3610B855F1E8F') 'Step 2 installed worker hash does not match; refusing install'
+        Assert ((Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash -eq '8D7E1D47C1744A987E5895C6BAA877E40F33BB4C21FB1E211C4D3E7F7AC4A8AD') 'Step 2 installed worker hash does not match; refusing install'
         $dest=Join-Path $Root 'Invoke-HEVCCommit.ps1'
         Assert (-not (Test-Path -LiteralPath $dest)) 'A commit engine is already installed; refusing overwrite'
         SelfTest
@@ -697,6 +773,7 @@ try {
     foreach($cmd in @('ffprobe','ffmpeg')) {Assert ($null -ne (Get-Command $cmd -ErrorAction SilentlyContinue)) "Missing $cmd"}
     Assert ($mutex.WaitOne(0)) 'HEVC worker or commit already active'
     $held=$true
+    if($StandaloneId){Invoke-StandaloneCommit $StandaloneId;return}
     if($Mode -in 'VerifyMember','RetireMember'){Confirm-MemberLibrary $MemberKey;return}
     if($MemberKey){Invoke-MemberCommit $MemberKey;return}
     $ctx=Preflight $EpisodeFileId

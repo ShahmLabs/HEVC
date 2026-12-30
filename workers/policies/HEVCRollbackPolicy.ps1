@@ -64,6 +64,20 @@ namespace HEVC {
     [HEVC.Hardlinks]::List([IO.Path]::GetFullPath($Path))
 }
 
+$StandaloneRoot='F:\Media\HEVC\Rollback\Standalone'
+function Get-StandaloneEpisodes {
+    & (Join-Path $PSScriptRoot 'Get-MediaQueue.ps1') -Standalone | ConvertFrom-Csv
+}
+
+function Get-StandaloneEpisode([int]$Id) {
+    $rows=@(Get-StandaloneEpisodes | Where-Object ArrFileId -eq ([string]$Id))
+    RP-Require ($rows.Count -eq 1) "Standalone ID $Id no longer has a single approved library match"
+    $row=$rows[0]
+    RP-Safe $row.Library 'F:\Media\Final\TV Shows'
+    RP-Require (@(Get-HEVCHardlinks $row.Library).Count -eq 1) 'Standalone episode became shared'
+    return $row
+}
+
 function Test-HEVCRejection($Manifest) {
     if ($Manifest.Status -cne 'FAILED_REVIEW_REQUIRED') {return $false}
     if ($Manifest.Error -cmatch '^Savings less than 10 percent: (-?[0-9]+(?:\.[0-9]+)?)%$') {
@@ -228,7 +242,7 @@ function RP-Expired($Receipt,[datetimeoffset]$Now) {
 }
 
 function Register-HEVCExpiry([string]$Key,[datetimeoffset]$PlacedUtc) {
-    RP-Require ($Key -cmatch '\A([1-9][0-9]*|[a-f0-9]{40}/[0-9]+)\z') 'Invalid expiry key'
+    RP-Require ($Key -cmatch '\A((?:local-)?[1-9][0-9]*|[a-f0-9]{40}/[0-9]+)\z') 'Invalid expiry key'
     $due=$PlacedUtc.AddHours(72).LocalDateTime
     # Task Scheduler stores whole seconds. Never round the deadline down.
     if($due.Ticks % [timespan]::TicksPerSecond){$due=$due.AddSeconds(1)}

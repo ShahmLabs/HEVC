@@ -14,6 +14,7 @@ Trigger: \HomeLab\Media\HEVC\ValidateEncoding
 Parameters: [ValidateSet('Preview','Configure','Install','RunOnce','Status','History')]
     [string]$Mode = 'Preview'
     NextMember defaults to off and selects one eligible member within disk and rollback limits.
+    StandaloneId selects an approved, single-link Sonarr file for Preview or RunOnce.
     MemberKey defaults to unset. Pass a torrent hash/index with Preview or RunOnce to stage a single member.
 Dependencies: PowerShell 7, Sonarr, qBittorrent, FFmpeg. Member mode also uses Get-MediaQueue.ps1, MediaQueue.py, Radarr, Seerr, HEVCRollbackPolicy.ps1 and Export-HEVCRemux.ps1.
 Permissions: HEVC operator with access to the configured media and worker paths
@@ -30,8 +31,10 @@ param(
     [ValidateSet('Preview','Configure','Install','RunOnce','Status','History')]
     [string]$Mode = 'Preview',
     [ValidatePattern('\A[0-9a-fA-F]{40}/(0|[1-9][0-9]*)\z')][string]$MemberKey,
-    [switch]$NextMember
+    [switch]$NextMember,
+    [ValidateRange(1,2147483647)][int]$StandaloneId
 )
+if ($StandaloneId -and ($NextMember -or $MemberKey -or $Mode -notin 'Preview','RunOnce')) {throw 'Choose a single standalone episode'}
 if ($NextMember -and $MemberKey) {throw 'Choose NextMember or MemberKey'}
 if (($NextMember -or $MemberKey) -and $Mode -notin 'Preview','RunOnce') {throw 'Member staging requires Preview or RunOnce'}
 # MEDIA-MAINTENANCE-DRAIN-V1: legacy and direct worker admission gate.
@@ -311,8 +314,8 @@ function Run-FFmpeg([string[]]$Arguments,[string]$Log) {
     if ($code -ne 0) { throw "FFmpeg failed with exit code $code. Log: $Log" }
 }
 . (Join-Path $PSScriptRoot 'HEVCStreamPolicy.ps1')
-function Check-Streams([object]$Before,[object]$After) {
-    $orig = @(Get-HEVCStreams $Before)
+function Check-Streams([object]$Before,[object]$After,[switch]$Standalone) {
+    $orig = @(Get-HEVCStreams $Before -ForComparison:$Standalone)
     $new = @($After.streams)
     Require ($orig.Count -eq $new.Count) 'Stream count changed after encoding'
     for ($i=0; $i -lt $orig.Count; $i++) {
@@ -410,12 +413,12 @@ function Complete-HEVCStage([object]$Candidate,[string]$SourceHash,[string]$Hist
     Write-HEVCAtomicManifest -Path $Path -Data $Manifest
     Write-ProcessingEvent -Key $HistoryKey -Candidate $Candidate -SourceHash $SourceHash -State ([string]$Manifest.Status) -Detail ([string]$Manifest.Error)
 }
-function Invoke-ValidatedEncode($Candidate,$SourceHash,$working,$status) {
+function Invoke-ValidatedEncode($Candidate,$SourceHash,$working,$status,[switch]$Standalone) {
     $target = $status.EncodedFile
     $before = Probe-Media $Candidate.Source
     $videos = @($before.streams | Where-Object codec_type -eq 'video')
     Require ($videos.Count -eq 1 -and $videos[0].codec_name -and $videos[0].codec_name -ne 'hevc' -and !$videos[0].disposition.attached_pic) 'Expected one playable non-HEVC video'
-    $streamMaps = foreach($stream in (Get-HEVCStreams $before)) { '-map'; "0:$($stream.index)" }
+    $streamMaps = foreach($stream in (Get-HEVCStreams $before -ForComparison:$Standalone)) { '-map'; "0:$($stream.index)" }
     $encodeArgs = @('-hide_banner','-nostdin','-nostats','-loglevel','warning','-n','-threads','12','-i',$Candidate.Source) + $streamMaps + @('-map_metadata','0','-map_chapters','0','-c','copy','-c:v:0','libx265','-preset','medium','-crf','18','-pix_fmt','yuv420p10le','-threads:v:0','12','-x265-params','pools=12','-max_muxing_queue_size','4096',$target)
     Write-Host "ENCODING: $($Candidate.Source)"
     Run-FFmpeg -Arguments $encodeArgs -Log (Join-Path $working 'Encode.log')
@@ -428,7 +431,7 @@ function Invoke-ValidatedEncode($Candidate,$SourceHash,$working,$status) {
         throw "Savings less than 10 percent: $percent%"
     }
     $after = Probe-Media $target
-    Check-Streams -Before $before -After $after
+    Check-Streams -Before $before -After $after -Standalone:$Standalone
     $audioCheck = @('-hide_banner','-nostdin','-nostats','-v','error','-xerror','-i',$target,'-map','0:a','-f','null','NUL')
     Write-Host 'VALIDATION: Audio decoding'
     Run-FFmpeg -Arguments $audioCheck -Log (Join-Path $working 'Audio-Decode.log')
@@ -488,6 +491,38 @@ function Invoke-ValidatedEncode($Candidate,$SourceHash,$working,$status) {
     $status.OriginalSHA256 = (Get-FileHash -LiteralPath $Candidate.Source -Algorithm SHA256).Hash
     Require ($status.OriginalSHA256 -eq $SourceHash) 'Source bytes changed during encoding or validation'
     $status.EncodedSHA256 = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+}
+
+function Invoke-StandaloneStage([int]$Id,[switch]$PreviewOnly) {
+    $row=Get-StandaloneEpisode $Id
+    $source=$row.Library
+    $bytes=[long]$row.Bytes
+    $dir=Join-Path $StandaloneRoot $Id
+    Require ($row.JellyfinCodec -ne 'hevc' -and (RP-Hash $source) -ceq $row.SourceSHA256) 'Standalone source changed'
+    Require (!(Test-Path -LiteralPath $dir)) 'Standalone attempt already exists'
+    Require ((Get-PSDrive F).Free -gt (2*$bytes+2GB) -and (RP-Bytes)+2*$bytes+1MB -le 15GB) 'Insufficient staging or rollback space'
+    if($PreviewOnly){$row;return}
+    if(Test-Path -LiteralPath $StandaloneRoot){RP-Safe $StandaloneRoot 'F:\Media\HEVC'}
+    $null=New-Item -ItemType Directory -Path $dir
+    $manifest=Join-Path $dir 'Encoding.json'
+    $output=Join-Path $dir 'validated.hevc.mkv'
+    $status=[ordered]@{Status='RUNNING';EncodedFile=$output;Source=$source;SourceSHA256=$row.SourceSHA256}
+    Write-HEVCAtomicManifest $manifest $status
+    try {
+        Invoke-ValidatedEncode @{Source=$source;OriginalBytes=$bytes} $row.SourceSHA256 $dir $status -Standalone
+    } catch {
+        $status.Status='FAILED_REVIEW_REQUIRED'
+        $status.Error=$_.Exception.Message
+        if(!(Test-HEVCRejection ($status | ConvertTo-Json | ConvertFrom-Json))){throw}
+        Require ((RP-Hash $source) -ceq $row.SourceSHA256) 'Source changed during standalone attempt'
+        RP-Safe $output $dir
+        Require (@(Get-HEVCHardlinks $output).Count -eq 1) 'Unexpected shared output'
+        [IO.File]::Delete($output)
+        $status.Status='KEEP_ORIGINAL'
+        Write-Host "Standalone ID $Id kept original: $($status.Error)"
+    } finally {
+        Write-HEVCAtomicManifest $manifest $status
+    }
 }
 
 function Select-NextMember($Inventory,[long]$FreeBytes,[long]$RollbackBytes,$History) {
@@ -681,6 +716,11 @@ function Invoke-Run([switch]$PreviewOnly) {
         $acquired = $mutex.WaitOne(0)
         Require $acquired 'Another media HEVC worker is already running'
         foreach ($exe in @('ffmpeg','ffprobe')) { Require ($null -ne (Get-Command $exe -ErrorAction SilentlyContinue)) "Missing $exe" }
+        if (!$PreviewOnly -and !(Test-HEVCMemoryAvailable)) {return}
+        if ($StandaloneId) {
+            Invoke-StandaloneStage $StandaloneId -PreviewOnly:$PreviewOnly
+            return
+        }
         if ($MemberKey -or $NextMember) {
             Invoke-MemberStage -Key $MemberKey -PreviewOnly:$PreviewOnly -SelectNext:$NextMember
             return

@@ -9,6 +9,8 @@ Compare verified prior links with explicit Seerr removal events and current avai
 Persist verified ownership for subsequent cleanup passes. Requires ReviewRemovals.
 .PARAMETER InspectStreams
 Probe media sequentially and hold upgrades missing protected tracks. Off by default.
+.PARAMETER Standalone
+List explicitly approved, unlinked Sonarr episodes with current library checks.
 .PARAMETER CheckLibrary
 Check current ARR and Jellyfin identities, Seerr availability, season and request state. Off by default.
 .PARAMETER VerifyDuplicates
@@ -35,7 +37,7 @@ Recovery: Resolve the failed service or inventory check before repeating the rev
 #>
 #requires -Version 7
 [CmdletBinding()]
-param([switch]$InspectStreams,[switch]$VerifyDuplicates,[switch]$CheckLibrary,[switch]$ReviewRemovals,[switch]$RecordLinks)
+param([switch]$InspectStreams,[switch]$VerifyDuplicates,[switch]$CheckLibrary,[switch]$ReviewRemovals,[switch]$RecordLinks,[switch]$Standalone)
 $ErrorActionPreference='Stop'
 $base='http://127.0.0.1:9432'
 $headers=@{Referer="$base/";Origin=$base}
@@ -72,6 +74,11 @@ console.log(JSON.stringify(items));
         throw 'Torrent roster or paths changed during inspection'
     }
     $inputData=@{media=($media|ConvertFrom-Json -NoEnumerate);torrents=@($inventory);verifyDuplicates=$VerifyDuplicates.IsPresent;checkLibrary=$CheckLibrary.IsPresent}
+    if($Standalone){
+        if($InspectStreams -or $VerifyDuplicates -or $ReviewRemovals){throw 'Standalone inspection must be separate from torrent decisions'}
+        $inputData.standalone=Get-Content -LiteralPath 'D:\Services\HEVC\Configuration\Standalone.json' -Raw | ConvertFrom-Json -NoEnumerate
+        $inputData.checkLibrary=$true
+    }
     if($RecordLinks -and !$ReviewRemovals){throw 'RecordLinks requires removal review'}
     if($ReviewRemovals){
         if(!$CheckLibrary){throw 'Removal review requires library checks'}

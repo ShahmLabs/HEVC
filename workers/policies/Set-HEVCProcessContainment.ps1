@@ -27,6 +27,16 @@ Recovery: Restart through the designated worker launcher.
 # The returned lease is intentionally held for the lifetime of the PowerShell
 # process. Do not dispose it while child processes may still be active.
 
+function Test-HEVCMemoryAvailable {
+    # Reserve an additional 2 GiB of headroom before admitting another encode.
+    $available=[long](Get-CimInstance Win32_OperatingSystem -Property FreePhysicalMemory -ErrorAction Stop).FreePhysicalMemory * 1KB
+    if ($available -lt 6GB) {
+        Write-Host "DEFERRED: only $([math]::Floor($available/1MB)) MiB available, need 6144 MiB before encoding"
+        return $false
+    }
+    return $true
+}
+
 function Initialize-HEVCProcessContainment {
     [CmdletBinding()]
     param(
@@ -133,6 +143,7 @@ namespace HEVC.ProcessContainment
     public static class Native
     {
         private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+        private const uint JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200;
         private const int JobObjectExtendedLimitInformation = 9;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -151,7 +162,7 @@ namespace HEVC.ProcessContainment
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr handle);
 
-        public static JobLease AttachCurrentProcess()
+        public static JobLease AttachCurrentProcess(ulong budget)
         {
             IntPtr job = CreateJobObject(IntPtr.Zero, null);
             if (job == IntPtr.Zero)
@@ -164,7 +175,8 @@ namespace HEVC.ProcessContainment
                     new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
 
                 info.BasicLimitInformation.LimitFlags =
-                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
+                info.JobMemoryLimit = new UIntPtr(budget);
 
                 int size = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
                 buffer = Marshal.AllocHGlobal(size);
@@ -175,7 +187,7 @@ namespace HEVC.ProcessContainment
                 {
                     throw new Win32Exception(
                         Marshal.GetLastWin32Error(),
-                        "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed.");
+                        "SetInformationJobObject(KILL_ON_JOB_CLOSE, JOB_MEMORY) failed.");
                 }
 
                 if (!AssignProcessToJobObject(job, GetCurrentProcess()))
@@ -204,17 +216,18 @@ namespace HEVC.ProcessContainment
         Add-Type -TypeDefinition $native -Language CSharp -ErrorAction Stop
     }
 
-    $lease = [HEVC.ProcessContainment.Native]::AttachCurrentProcess()
+    $lease = [HEVC.ProcessContainment.Native]::AttachCurrentProcess(4GB)
     $global:HEVCProcessContainmentLease = $lease
     $global:HEVCProcessContainmentInfo = [pscustomobject]@{
         Role = $Role
         ProcessId = $PID
+        JobMemoryLimit = 4GB
         JobObjectHandle = ('0x{0:X}' -f $lease.Handle.ToInt64())
         Limit = 'JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE'
         DescendantsInherit = $true
         FailurePolicy = 'Fail closed'
     }
 
-    Write-Host "PROCESS CONTAINMENT ACTIVE: role=$Role PID=$PID KILL_ON_JOB_CLOSE"
+    Write-Host "PROCESS CONTAINMENT ACTIVE: role=$Role PID=$PID KILL_ON_JOB_CLOSE JOB_MEMORY=4GiB"
     return $global:HEVCProcessContainmentInfo
 }

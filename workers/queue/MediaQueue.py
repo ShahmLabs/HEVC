@@ -553,6 +553,24 @@ def review_removal(t, rows, checks, titles, data, records, ready):
             and removal_receipts_safe(key, members, paths))
 
 
+def standalone_rows(data, identities, events, ownership, claims):
+    approved = {Path(item["path"]): item for item in data["standalone"]}
+    if len(approved) != len(data["standalone"]) or len({a["file"] for a in approved.values()}) != len(approved):
+        raise ValueError("Duplicate standalone approval")
+    checks = library_checks(approved, identities, data["media"])
+    for path, item in approved.items():
+        if path not in checks or not path.is_relative_to(ROOT / "Final/TV Shows") or path.suffix.lower() != ".mkv":
+            continue
+        app, owner, file_id, tvdb, size, _, _, _, episode, _ = identities[path][0]
+        status, jf, codec = checks[path]
+        if (app != "sonarr" or (tvdb, episode, file_id) != (item["tvdb"], item["episode"], item["file"])
+                or status != "Matched" or path.stat().st_nlink != 1 or ownership[path] or claims[path]
+                or any(info["downloadHash"] for _, _, _, info in events.get(owner, []))
+                or not re.fullmatch("[A-F0-9]{64}", item["sha256"])):
+            continue
+        yield app, owner, file_id, tvdb, path, size, jf, codec, item["sha256"]
+
+
 def main():
     data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
     torrents = data["torrents"]
@@ -594,6 +612,13 @@ def main():
             member["target"] = target
             if target:
                 claims[Path(target)] += 1
+    if "standalone" in data:
+        sys.stdout.reconfigure(encoding="utf-8")
+        out = csv.writer(sys.stdout, lineterminator="\n")
+        out.writerow(["Category", "ArrOwnerId", "ArrFileId", "SeerrExternalId", "Library", "Bytes",
+                      "JellyfinId", "JellyfinCodec", "SourceSHA256"])
+        out.writerows(standalone_rows(data, identities, dbs["sonarr"][1], ownership, claims))
+        return
     # Byte matches are evidence only. Keep them out of the ARR ownership and scheduling decisions.
     verify_duplicates = data.get("verifyDuplicates") is True
     review_paths = set(claims)

@@ -27,7 +27,7 @@ Recovery: Reconcile pending transactions against rollback records.
 param(
     [ValidateSet('Preview','SelfTest','CommitReady','RunOnce','Audit','InstallTask','DisableTask','ReconcileOnly','LifecycleAudit','Expire')]
     [string]$Mode='Preview',
-    [ValidatePattern('\A([1-9][0-9]*|[a-f0-9]{40}/[0-9]+)\z')][string]$ExpiryKey,
+    [ValidatePattern('\A((?:local-)?[1-9][0-9]*|[a-f0-9]{40}/[0-9]+)\z')][string]$ExpiryKey,
     [ValidateRange(0,2147483647)][int]$MaxCycles=0,
     [switch]$AuthorizeLibraryReplacement
 )
@@ -53,8 +53,8 @@ $NewTask='CoordinateEncoding'
 $Installed=Join-Path $Root 'Invoke-HEVCUnattended.ps1'
 $Launcher=Join-Path $Root 'LaunchHEVCUnattended.vbs'
 $Logs=Join-Path 'D:\Services\HEVC' 'Logs\Unattended'
-$ExpectedWorker='EE0990F9EEB9E444E0EB53987EE1767CC1B592E831BC73ACCEB3610B855F1E8F'
-$ExpectedCommit='DBCDB146B58EC1E607CE512EBDF893B16F54FBD8FAF47124C7D3DF85438FBE88'
+$ExpectedWorker='8D7E1D47C1744A987E5895C6BAA877E40F33BB4C21FB1E211C4D3E7F7AC4A8AD'
+$ExpectedCommit='524CDE48417C0A179BECF46F0BC5C27383E37D4341CD95AA2A36D04060626B0C'
 $SonarrBase='http://127.0.0.1:8989/api/v3'
 $SonarrConfig='D:\Docker\Volumes\sonarr\config.xml'
 $script:LogFile=$null
@@ -714,6 +714,74 @@ function Test-MaintenanceDrain {
 function Assert-MaintenanceBoundary {
     if (Test-MaintenanceDrain) { throw 'MEDIA_MAINTENANCE_DRAIN_REQUESTED' }
 }
+function Sync-StandaloneReceipts {
+    if(!(Test-Path -LiteralPath $StandaloneRoot)){return}
+    RP-Safe $StandaloneRoot 'F:\Media\HEVC'
+    foreach($dir in Get-ChildItem -LiteralPath $StandaloneRoot -Directory){
+        $path=Join-Path $dir.FullName 'Commit.json'
+        if(!(Test-Path -LiteralPath $path)){continue}
+        try {
+            RP-Safe $path $StandaloneRoot
+            $r=RP-Json $path
+            Assert ($dir.Name -cmatch '\A[1-9][0-9]*\z' -and $r.Member.ArrFileId -eq $dir.Name) 'Invalid standalone receipt'
+            if($r.PSObject.Properties['Retirement']){
+                Assert ($r.Retirement.State -eq 'CONFIRMED') 'Standalone retirement interrupted'
+                continue
+            }
+            Assert ($r.Status -in 'AWAITING_LIBRARY_VERIFICATION','LIBRARY_VERIFIED') 'Standalone commit interrupted'
+            if(Test-PlacementExpiry $r ([datetimeoffset]::UtcNow)){$op='RetireMember'}
+            elseif($r.Status -eq 'AWAITING_LIBRARY_VERIFICATION'){$op='VerifyMember'}
+            else{continue}
+            Assert-MaintenanceBoundary
+            $null=Invoke-Child $Commit @('-Mode',$op,'-StandaloneId',$dir.Name,'-AllowCommit')
+        } catch {
+            Assert-MaintenanceBoundary
+            Log "HOLD standalone $($dir.Name): $($_.Exception.Message)"
+        }
+    }
+}
+
+function Invoke-StandaloneCycle {
+    if(!(Test-Path -LiteralPath 'D:\Services\HEVC\Configuration\Standalone.json')){return 'None'}
+    $free=(Get-PSDrive F).Free
+    $reserve=RP-Bytes
+    $eligible=@(Get-StandaloneEpisodes | Where-Object JellyfinCodec -ne 'hevc' | Sort-Object {[long]$_.Bytes})
+    foreach($row in $eligible){
+        $id=$row.ArrFileId
+        $dir=Join-Path $StandaloneRoot $id
+        $stage=Join-Path $dir 'Encoding.json'
+        if(Test-Path -LiteralPath (Join-Path $dir 'Commit.json')){continue}
+        $attempted=!(Test-Path -LiteralPath $dir)
+        if($attempted){
+            $need=2*[long]$row.Bytes
+            if($reserve+$need+1MB -gt 15GB -or $free -le $need+2GB){continue}
+            Assert-MaintenanceBoundary
+            if((SHA $row.Library) -cne $row.SourceSHA256){Log "HOLD standalone $id source changed";continue}
+            try {
+                $null=Invoke-Child $Worker @('-Mode','RunOnce','-StandaloneId',$id)
+            } catch {
+                Assert-MaintenanceBoundary
+                if(!(Test-Path -LiteralPath $stage) -or (RP-Json $stage).Status -ne 'FAILED_REVIEW_REQUIRED'){throw}
+                Log "HOLD standalone $id encoding failed, original retained"
+                return 'Held'
+            }
+            if(!(Test-Path -LiteralPath $stage)){return 'Deferred'}
+        }
+        if(!(Test-Path -LiteralPath $stage)){Log "HOLD standalone $id missing encoding record";continue}
+        RP-Safe $stage $StandaloneRoot
+        $record=RP-Json $stage
+        if($record.Status -eq 'KEEP_ORIGINAL'){
+            if($attempted){return 'Kept'}
+            continue
+        }
+        if($record.Status -ne 'VALIDATED_STAGED_ONLY'){Log "HOLD standalone $id $($record.Status)";continue}
+        Assert-MaintenanceBoundary
+        $null=Invoke-Child $Commit @('-Mode','Commit','-StandaloneId',$id,'-AllowCommit')
+        return 'Placed'
+    }
+    return 'None'
+}
+
 function Invoke-MemberExpiry {
     $members=Join-Path (Split-Path -Parent $RollbackRoot) 'Members'
     if(!(Test-Path -LiteralPath $members)){return}
@@ -1026,7 +1094,9 @@ try {
         Assert ($AuthorizeLibraryReplacement.IsPresent -and $ExpiryKey) 'Expiry requires authorization and a target'
         Lock-Controller
         Assert-MaintenanceBoundary
-        if ($ExpiryKey.Contains('/')) {
+        if ($ExpiryKey.StartsWith('local-')) {
+            $null=Invoke-Child $Commit @('-Mode','RetireMember','-StandaloneId',$ExpiryKey.Substring(6),'-AllowCommit')
+        } elseif ($ExpiryKey.Contains('/')) {
             $file=Join-Path (Split-Path -Parent $RollbackRoot) "Members\$ExpiryKey\Commit.json"
             $receipt=RP-Json $file
             if ($receipt.PSObject.Properties['Retirement'] -and $receipt.Retirement.State -eq 'CONFIRMED'){return}
@@ -1096,10 +1166,11 @@ try {
     Assert-MaintenanceBoundary
     Recover-BStarted
     Reconcile-BLegacyOne
-    if($Mode -eq 'RunOnce'){Invoke-MemberExpiry}
+    if($Mode -eq 'RunOnce'){Invoke-MemberExpiry;Sync-StandaloneReceipts}
     $null=Sweep-Staging $true $true
     Invoke-PostCommitCleanup
     if ($Mode -eq 'CommitReady') {Log 'COMMIT READY COMPLETE: no new encoding';return}
+    $standaloneDone=$false
     for($i=1;($MaxCycles -eq 0) -or ($i -le $MaxCycles);$i++) {
         if (Test-Path -LiteralPath (Join-Path 'D:\Services\HEVC' 'State\CoordinatorStop.request')) {
             Log 'GRACEFUL STOP: cycle boundary reached; no encoding or commit active'
@@ -1109,8 +1180,19 @@ try {
             Log 'DEFERRED: less than 10 GiB free on F: before a new encoding cycle'
             return
         }
+        if(!(Test-HEVCMemoryAvailable)){return}
         Log "CYCLE ${i}: run one eligible source, stage, validate, then guarded commit"
         Assert-MaintenanceBoundary
+        if(!$standaloneDone -and !(Get-PendingMember)){
+            $localResult=Invoke-StandaloneCycle
+            if($localResult -eq 'Deferred'){return}
+            if($localResult -in 'Kept','Held'){continue}
+            if($localResult -eq 'Placed'){
+                Sync-StandaloneReceipts
+                continue
+            }
+            $standaloneDone=$true
+        }
         $member=Invoke-MemberCycle
         if($member -eq 'Pending'){Log 'DEFERRED: resume member verification on the next scheduled run';return}
         if($member -eq 'Verified'){Invoke-PostCommitCleanup;continue}
