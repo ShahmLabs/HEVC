@@ -50,6 +50,7 @@ try {
 const db = new (require('node:sqlite').DatabaseSync)('/app/config/db/db.sqlite3',{readOnly:true});
 const items = db.prepare('SELECT mediaType,tvdbId,tmdbId,status,externalServiceId,jellyfinMediaId, ' +
     '(SELECT count(*) FROM media_request r WHERE r.mediaId=m.id AND r.is4k=0 AND r.status IS NOT 5) openRequests, ' +
+    'EXISTS(SELECT 1 FROM season s WHERE s.mediaId=m.id AND s.seasonNumber=0) hasSpecials, ' +
     '(SELECT json_group_array(seasonNumber) FROM season s WHERE s.mediaId=m.id AND s.status=5) seasons FROM media m').all();
 for (const item of items) item.seasons=JSON.parse(item.seasons);
 console.log(JSON.stringify(items));
@@ -130,8 +131,8 @@ foreach($item in $inventory){
                 if(!$heldUpgrade -and !$missing.Count){$action='Verify upgrade'}
             }
             elseif(Test-HEVCAmbiguousTracks $probe){$missing=@('ambiguous-language')}
-            elseif($codec -eq 'h264'){$action='Encode candidate'}
-            elseif($codec -in 'hevc','av1','vp9'){$action=if($remove -gt 0){'Remux candidate'}else{'Keep original'}}
+            elseif($codec -and $codec -ne 'hevc'){$action='Encode candidate'}
+            elseif($codec -eq 'hevc'){$action=if($remove -gt 0){'Remux candidate'}else{'Keep original'}}
         }
     }
     $item|Add-Member -NotePropertyMembers @{VideoCodec=$codec;ExcludedTracks=$remove;MemberAction=$action;MissingTracks=($missing -join ',')}

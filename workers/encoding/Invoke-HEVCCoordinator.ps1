@@ -35,8 +35,8 @@ $Journal=Join-Path 'D:\Services\HEVC' 'State\ProcessingHistory.jsonl'
 $StageRoot='F:\Media\HEVC\Staging'
 $Destination=Join-Path $Root 'Invoke-HEVCCoordinator.ps1'
 $TaskName='ValidateEncoding'
-$ExpectedWorkerHash='04E4CBEC46E802176966F5D98C9D1EA94CFC32A15F74E0BE2D4B7E89D14B6F20'
-$ExpectedCommitHash='7F578C34F5A3EF660D3C0A672936ADE36B12655056F8DF49F285847901355878'
+$ExpectedWorkerHash='EE0990F9EEB9E444E0EB53987EE1767CC1B592E831BC73ACCEB3610B855F1E8F'
+$ExpectedCommitHash='DBCDB146B58EC1E607CE512EBDF893B16F54FBD8FAF47124C7D3DF85438FBE88'
 function Assert([bool]$Condition,[string]$Message) { if (-not $Condition) { throw $Message } }
 function Hash([string]$File) { return (Get-FileHash -LiteralPath $File -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant() }
 function Read-History([string]$Path) {

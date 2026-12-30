@@ -11,7 +11,7 @@ Component: HEVC
 Maintainer: HomeLab
 Execution: Scheduled
 Trigger: \HomeLab\Media\HEVC\CoordinateEncoding
-Parameters: [ValidateSet('Preview','SelfTest','CommitReady','RunOnce','Audit','InstallTask','DisableTask','ReconcileOnly','LifecycleAudit')]
+Parameters: [ValidateSet('Preview','SelfTest','CommitReady','RunOnce','Audit','InstallTask','DisableTask','ReconcileOnly','LifecycleAudit','Expire')]
     [string]$Mode='Preview', [ValidateRange(0,2147483647)][int]$MaxCycles=0, [switch]$AuthorizeLibraryReplacement
 Dependencies: PowerShell 7, Sonarr, Radarr, Jellyfin, Seerr, qBittorrent, FFmpeg and Python
 Permissions: HEVC operator with access to the configured media and worker paths
@@ -25,8 +25,9 @@ Recovery: Reconcile pending transactions against rollback records.
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Preview','SelfTest','CommitReady','RunOnce','Audit','InstallTask','DisableTask','ReconcileOnly','LifecycleAudit')]
+    [ValidateSet('Preview','SelfTest','CommitReady','RunOnce','Audit','InstallTask','DisableTask','ReconcileOnly','LifecycleAudit','Expire')]
     [string]$Mode='Preview',
+    [ValidatePattern('\A([1-9][0-9]*|[a-f0-9]{40}/[0-9]+)\z')][string]$ExpiryKey,
     [ValidateRange(0,2147483647)][int]$MaxCycles=0,
     [switch]$AuthorizeLibraryReplacement
 )
@@ -37,7 +38,7 @@ $Root='D:\Services\HEVC\Workers'
 . (Join-Path $PSScriptRoot 'HEVCRollbackPolicy.ps1')
 
 $ContainmentModule=Join-Path $Root 'Set-HEVCProcessContainment.ps1'
-if($Mode -in @('Preview','CommitReady','RunOnce','Audit','ReconcileOnly')) {
+if($Mode -in @('Preview','CommitReady','RunOnce','Audit','ReconcileOnly','Expire')) {
     if(-not (Test-Path -LiteralPath $ContainmentModule -PathType Leaf)){throw 'HEVC process-containment module missing. Refusing to launch child processes.'}
     . $ContainmentModule
     Initialize-HEVCProcessContainment -Role Coordinator -ScriptPath $PSCommandPath | Out-Null
@@ -52,8 +53,8 @@ $NewTask='CoordinateEncoding'
 $Installed=Join-Path $Root 'Invoke-HEVCUnattended.ps1'
 $Launcher=Join-Path $Root 'LaunchHEVCUnattended.vbs'
 $Logs=Join-Path 'D:\Services\HEVC' 'Logs\Unattended'
-$ExpectedWorker='1BD4682CC945BCA95299B43BE23EB03EC7B95928FC01175373BDD770C3E8BB99'
-$ExpectedCommit='1FD47F4194B03B71567F6FC081A81DE77E9A6F22D7B927F48B28367B6A8ECFEE'
+$ExpectedWorker='EE0990F9EEB9E444E0EB53987EE1767CC1B592E831BC73ACCEB3610B855F1E8F'
+$ExpectedCommit='DBCDB146B58EC1E607CE512EBDF893B16F54FBD8FAF47124C7D3DF85438FBE88'
 $SonarrBase='http://127.0.0.1:8989/api/v3'
 $SonarrConfig='D:\Docker\Volumes\sonarr\config.xml'
 $script:LogFile=$null
@@ -108,7 +109,7 @@ function Assert-Preflight {
     Assert-WorkerBuild $Worker $Commit
     Assert (Test-Path -LiteralPath $Journal -PathType Leaf) 'History journal missing'
     Assert (Test-Path -LiteralPath $SonarrConfig -PathType Leaf) 'Sonarr config missing'
-    foreach($name in @('pwsh','ffmpeg','ffprobe','fsutil')) {Assert ($null -ne (Get-Command $name -ErrorAction SilentlyContinue)) "Executable missing: $name"}
+    foreach($name in @('pwsh','ffmpeg','ffprobe')) {Assert ($null -ne (Get-Command $name -ErrorAction SilentlyContinue)) "Executable missing: $name"}
     $null=Read-History
 }
 function Lock-Controller {
@@ -725,8 +726,13 @@ function Invoke-MemberExpiry {
         $receipt=RP-Json $file.FullName
         if(!(Test-MemberExpiry $receipt ([datetimeoffset]::UtcNow))){continue}
         Assert ($receipt.Member.MemberKey -eq $key) 'Wrong member rollback identity'
-        $null=Invoke-Child $Commit @('-Mode','RetireMember','-MemberKey',$key,'-AllowCommit')
-        Log "Member rollback retirement checked for $key"
+        try {
+            $null=Invoke-Child $Commit @('-Mode','RetireMember','-MemberKey',$key,'-AllowCommit')
+            Log "Member rollback retirement checked for $key"
+        } catch {
+            Assert-MaintenanceBoundary
+            Log "HOLD rollback $key $($_.Exception.Message)"
+        }
     }
 }
 function Invoke-PostCommitCleanup {
@@ -1016,6 +1022,28 @@ try {
     Start-Log
     if ($Mode -in @('RunOnce','CommitReady')) { Assert-MaintenanceBoundary }
     Assert-Preflight
+    if ($Mode -eq 'Expire') {
+        Assert ($AuthorizeLibraryReplacement.IsPresent -and $ExpiryKey) 'Expiry requires authorization and a target'
+        Lock-Controller
+        Assert-MaintenanceBoundary
+        if ($ExpiryKey.Contains('/')) {
+            $file=Join-Path (Split-Path -Parent $RollbackRoot) "Members\$ExpiryKey\Commit.json"
+            $receipt=RP-Json $file
+            if ($receipt.PSObject.Properties['Retirement'] -and $receipt.Retirement.State -eq 'CONFIRMED'){return}
+            $null=Invoke-Child $Commit @('-Mode','RetireMember','-MemberKey',$ExpiryKey,'-AllowCommit')
+        } else {
+            $items=@(Get-StageCandidates | Where-Object Id -eq ([int]$ExpiryKey))
+            Assert ($items.Count -eq 1) 'Expected one validated episode'
+            $entries=@(Read-Receipts $items[0].Id | Where-Object {$_.Data.Status -eq 'COMMITTED'})
+            Assert ($entries.Count -eq 1) 'Expected one committed receipt'
+            $entry=$entries[0]
+            $historical=Verify-Completed $items[0].Manifest $entry.Data
+            RP-ReviewExpiry $entry $historical $true
+            Assert (!(Test-Path -LiteralPath $entry.Data.Backup)) 'Episode rollback still held'
+        }
+        Log "Expiry complete for $ExpiryKey"
+        return
+    }
     if ($Mode -eq 'DisableTask') {
         $task=Get-ScheduledTask -TaskPath '\HomeLab\Media\HEVC\' -TaskName $NewTask -ErrorAction SilentlyContinue
         if ($null -ne $task) {Disable-ScheduledTask -TaskPath '\HomeLab\Media\HEVC\' -TaskName $NewTask | Out-Null;Log 'Unattended task disabled'}
@@ -1095,6 +1123,7 @@ try {
     }
     Log 'RUN COMPLETE: post-commit cleanup boundaries completed'
  } catch {
+    if ($Mode -eq 'Expire') {Log ('EXPIRY HELD: '+$_.Exception.Message);throw}
     if ($_.Exception.Message -ceq 'MEDIA_MAINTENANCE_DRAIN_REQUESTED' -or
         ($_.Exception.Message -ceq "Child failed with exit 75 : $Worker" -and (Test-MaintenanceDrain))) {
         Log 'DRAINED: maintenance request acknowledged at a transaction boundary'

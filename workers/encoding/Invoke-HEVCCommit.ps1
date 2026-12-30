@@ -57,9 +57,7 @@ function LocalPath([string]$Path) {
     throw "Unexpected Sonarr path: $Path"
 }
 function Hardlinks([string]$Path) {
-    $lines=@(& fsutil hardlink list $Path 2>&1)
-    Assert ($LASTEXITCODE -eq 0) "fsutil failed for $Path"
-    return @($lines | ForEach-Object {([string]$_).Trim()} | Where-Object { $_.StartsWith('\') } | ForEach-Object { 'F:' + $_ })
+    Get-HEVCHardlinks $Path | ForEach-Object { 'F:' + $_ }
 }
 function Probe([string]$Path) {
     $json=@(& ffprobe -v error -show_streams -show_chapters -show_format -of json -i $Path 2>&1)
@@ -67,6 +65,16 @@ function Probe([string]$Path) {
     return ($json -join "`n" | ConvertFrom-Json -Depth 40)
 }
 . (Join-Path $PSScriptRoot 'HEVCStreamPolicy.ps1')
+function Get-CopiedStreamHashes([string]$Path) {
+    # Include codec extradata (subtitle headers and fonts) as well as packet payloads.
+    $lines=@(& ffmpeg -nostdin -v error -i $Path -map 0 -map '-0:V' -c copy -f streamhash -hash sha256 -)
+    Assert ($LASTEXITCODE -eq 0 -and @($lines -match '^\d+,').Count -gt 0) 'Could not verify retained streams'
+    return ($lines -join "`n")
+}
+function Assert-CopiedStreams([string]$Original,[string]$Encoded) {
+    Assert ((Get-CopiedStreamHashes $Original) -ceq (Get-CopiedStreamHashes $Encoded)) 'Retained stream content changed'
+}
+
 function StreamsMatch($Old,$New) {
     $a=@(Get-HEVCStreams $Old); $b=@($New.streams)
     Assert ($a.Count -eq $b.Count) "Stream counts differ: $($a.Count) vs $($b.Count)"
@@ -169,6 +177,7 @@ function Preflight([int]$Id) {
     $calc=100 * (($originalBytes - (Get-Item -LiteralPath $encoded).Length) / $originalBytes)
     Assert ($calc -ge 10) 'Actual savings less than 10%'
     StreamsMatch (Probe $library) (Probe $encoded)
+    Assert-CopiedStreams $library $encoded
     $sonarr=GetSonarr $Id
     Assert ((LocalPath ([string]$sonarr.File.path)) -ieq $library) 'Sonarr episode file path mismatch'
     Assert ([int64]$sonarr.File.size -eq (Get-Item -LiteralPath $library).Length) 'Sonarr episode size mismatch'
@@ -207,11 +216,12 @@ function ReplaceTransaction([string]$Library,[string]$Encoded,[string]$Backup,[s
         Assert ((Hash $Library) -eq $OriginalHash) 'Source changed before commit'
         Assert ((Hash $Torrent) -eq $OriginalHash) 'Torrent changed before commit'
         [IO.File]::Replace($Incoming,$Library,$Backup,$true)
+        $placedUtc=[datetime]::UtcNow.ToString('o')
         $replaced=$true
         Assert ((Hash $Library) -eq $EncodedHash) 'Library SHA256 mismatch after commit'
         Assert ((Hash $Backup) -eq $OriginalHash) 'Rollback backup SHA256 mismatch'
         Assert ((Hash $Torrent) -eq $OriginalHash) 'Torrent SHA256 changed after commit'
-        return [pscustomobject]@{Status='COMMITTED';Backup=$Backup}
+        return [pscustomobject]@{Status='COMMITTED';Backup=$Backup;PlacedUtc=$placedUtc}
     } catch {
         $problem=$_.Exception.Message
         # A replace can have succeeded even if a subsequent check failed.
@@ -298,6 +308,7 @@ function Test-MemberOutput($Manifest,$Row,[string]$Work) {
             [double]::IsFinite([double]$encoding.VMAF) -and [double]$encoding.VMAF -ge 95 -and [double]$encoding.VMAF -le 100 -and
             [decimal]$bytes -le 0.90d * [decimal]$Row.Bytes) 'Member quality gate failed'
         StreamsMatch $before (Probe $expected)
+        Assert-CopiedStreams $source $expected
     }else{
         $check=& (Join-Path $PSScriptRoot 'Export-HEVCRemux.ps1') -Source $source -Directory (Split-Path -Parent $expected) -VerifyOnly
         Assert ($check.Removed -eq $removed -and $check.Path -ieq $expected) 'Remux evidence mismatch'
@@ -351,7 +362,8 @@ function Invoke-MemberCommit([string]$Key) {
     WriteReceipt $path $receipt
     try {
         if($replace){
-            $null=ReplaceTransaction $library $m.Output $backup $m.SourceSHA256 $m.OutputSHA256 $torrent $rejected $incoming
+            $result=ReplaceTransaction $library $m.Output $backup $m.SourceSHA256 $m.OutputSHA256 $torrent $rejected $incoming
+            $receipt.PlacedUtc=$result.PlacedUtc
         }else{
             Assert ((Hash $library) -eq $m.SourceSHA256 -and (Hash $torrent) -eq $m.SourceSHA256) 'Original changed before retention'
         }
@@ -365,6 +377,7 @@ function Invoke-MemberCommit([string]$Key) {
     }
     Write-Host "Member pending library verification. Torrent retained: $path"
     if($replace){
+        Register-HEVCExpiry $Key $receipt.PlacedUtc
         $receiptHash=Hash $path
         $pending=RP-Json $path
         Assert ($pending.StageSHA256 -eq $stageHash -and $pending.Member.MemberKey -eq $Key -and
@@ -620,7 +633,16 @@ function SelfTest {
         WriteReceipt $receiptTest ([ordered]@{Status='PREPARED'})
         WriteReceipt $receiptTest ([ordered]@{Status='REPLACED_POSTCHECK_PENDING'})
         Assert ((Get-Content -LiteralPath $receiptTest -Raw | Convert-HEVCRecordPath | ConvertFrom-Json).Status -eq 'REPLACED_POSTCHECK_PENDING') 'SelfTest: receipt overwrite failed'
-        [void](ReplaceTransaction $lib $encoded $backup $origHash $encHash $torrent $reject $incoming)
+        $long=Join-Path $dir ('a'*140)
+        $null=New-Item -ItemType Directory -Path $long
+        $aliasPath=Join-Path $long (('b'*120)+'.mkv')
+        $link=New-Item -ItemType HardLink -Path (Join-Path $dir 'short.mkv') -Target $lib
+        [IO.File]::Move($link.FullName,$aliasPath)
+        $names=@(Get-HEVCHardlinks $aliasPath)
+        Assert ($names.Count -eq 3 -and $names -contains $aliasPath.Substring(2)) 'SelfTest: long hardlink not found'
+        [IO.File]::Delete($aliasPath)
+        $transaction=ReplaceTransaction $lib $encoded $backup $origHash $encHash $torrent $reject $incoming
+        Assert ([bool]$transaction.PlacedUtc) 'SelfTest: placement time missing'
         Assert ((Hash $lib) -eq $encHash -and (Hash $torrent) -eq $origHash -and (Hash $backup) -eq $origHash) 'SelfTest: commit/hardlink/backup failed'
         [IO.File]::Replace($backup,$lib,$reject,$true)
         Assert ((Hash $lib) -eq $origHash -and (Hash $torrent) -eq $origHash) 'SelfTest: manual rollback failed'
@@ -629,8 +651,10 @@ function SelfTest {
         catch {if($_.Exception.Message -ne 'Replacement destination is already occupied'){throw};$blocked=$true}
         Assert ($blocked -and (Hash $reject) -eq $encHash -and (Hash $lib) -eq $origHash) 'SelfTest: rollback evidence was overwritten'
         $now=[datetimeoffset]::UtcNow
-        $due=[pscustomobject]@{Status='LIBRARY_VERIFIED';Action='Use remux';Backup=$backup;TimeUtc=$now.AddDays(-4);LibraryVerifiedUtc=$now.AddHours(-72)}
+        $due=[pscustomobject]@{Status='LIBRARY_VERIFIED';Action='Use remux';Backup=$backup;TimeUtc=$now.AddDays(-4);PlacedUtc=$now.AddHours(-72);LibraryVerifiedUtc=$now.AddHours(-70)}
         Assert (!(Test-MemberExpiry $due ($now.AddSeconds(-1))) -and (Test-MemberExpiry $due $now)) 'SelfTest: incorrect rollback boundary'
+        $episode=[pscustomobject]@{Status='COMMITTED';TimeUtc=$due.TimeUtc;PlacedUtc=$due.PlacedUtc;SonarrVerifiedUtc=$due.LibraryVerifiedUtc}
+        Assert (!(RP-Expired $episode ($now.AddSeconds(-1))) -and (RP-Expired $episode $now)) 'SelfTest: incorrect episode rollback boundary'
         $due | Add-Member -NotePropertyName Retirement -NotePropertyValue @{State='PREPARED'}
         Assert (!(Test-MemberExpiry $due $now)) 'SelfTest: interrupted retirement must be held'
         $member=[pscustomobject]@{MemberKey=('a'*40+'/0');Category='radarr';ArrOwnerId='1';ArrFileId='2';SeerrExternalId='3'
@@ -659,7 +683,7 @@ try {
     if ($Mode -eq 'Install') {
         Assert ((Get-ScheduledTask -TaskPath '\HomeLab\Media\HEVC\' -TaskName 'ValidateEncoding' -ErrorAction Stop).State -eq 'Disabled') 'HEVC scheduled task must remain Disabled'
         $worker=Join-Path $Root 'Test-HEVCEncoding.ps1'
-        Assert ((Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash -eq '030CF02CA388244AA1B61A084A95956C8C1B22BBE42C54E87C447F75102A02C5') 'Step 2 installed worker hash does not match; refusing install'
+        Assert ((Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash -eq 'EE0990F9EEB9E444E0EB53987EE1767CC1B592E831BC73ACCEB3610B855F1E8F') 'Step 2 installed worker hash does not match; refusing install'
         $dest=Join-Path $Root 'Invoke-HEVCCommit.ps1'
         Assert (-not (Test-Path -LiteralPath $dest)) 'A commit engine is already installed; refusing overwrite'
         SelfTest
@@ -670,7 +694,7 @@ try {
         return
     }
     Assert ((Get-ScheduledTask -TaskPath '\HomeLab\Media\HEVC\' -TaskName 'ValidateEncoding' -ErrorAction Stop).State -eq 'Disabled') 'HEVC scheduled task must remain Disabled'
-    foreach($cmd in @('ffprobe','fsutil')) {Assert ($null -ne (Get-Command $cmd -ErrorAction SilentlyContinue)) "Missing $cmd"}
+    foreach($cmd in @('ffprobe','ffmpeg')) {Assert ($null -ne (Get-Command $cmd -ErrorAction SilentlyContinue)) "Missing $cmd"}
     Assert ($mutex.WaitOne(0)) 'HEVC worker or commit already active'
     $held=$true
     if($Mode -in 'VerifyMember','RetireMember'){Confirm-MemberLibrary $MemberKey;return}
@@ -695,6 +719,7 @@ try {
     WriteReceipt $receiptPath $receipt
     try {
         $result=ReplaceTransaction $ctx.Library $ctx.Encoded $backup $ctx.OriginalHash $ctx.EncodedHash $ctx.Download $rejected $incoming
+        $receipt.PlacedUtc=$result.PlacedUtc
         $receipt.Status='REPLACED_POSTCHECK_PENDING'
         $receipt.UpdatedUtc=[DateTime]::UtcNow.ToString('o')
         WriteReceipt $receiptPath $receipt
@@ -727,6 +752,7 @@ try {
         WriteReceipt $receiptPath $receipt
         throw "Commit failed: $reason. Final state: $($receipt.Status). Receipt: $receiptPath"
     }
+    Register-HEVCExpiry ([string]$EpisodeFileId) $receipt.PlacedUtc
 } finally {
     if($held){$mutex.ReleaseMutex()}
     $mutex.Dispose()

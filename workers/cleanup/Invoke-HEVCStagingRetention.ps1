@@ -80,11 +80,7 @@ function Safe-Path([string]$Path){
     Need (-not (($p.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) "Reparse point rejected: $Path"
 }
 function Hardlink-Count([string]$Path){
-    $out=@(& fsutil.exe hardlink list $Path 2>&1)
-    Need ($LASTEXITCODE -eq 0) "Hardlink query failed: $Path"
-    $names=@($out | ForEach-Object {([string]$_).Trim()} | Where-Object {$_ -match '^\\'})
-    Need ($names.Count -gt 0) "Hardlink response empty: $Path"
-    return $names.Count
+    return @(Get-HEVCHardlinks $Path).Count
 }
 function Append-Retirement([object]$Item,[string]$State){
     Need ($State -in @('INTENT','CONFIRMED')) "Invalid staging retirement state: $State"

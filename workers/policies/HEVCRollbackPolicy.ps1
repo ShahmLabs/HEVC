@@ -18,11 +18,52 @@ Inputs: Provide path, digest and transaction helpers to HEVC callers.
 Outputs: Validate rollback evidence.
 Logging: Calling process output and errors
 ExitCodes: 0 on success, nonzero on failure. A maintenance deferral may return without processing.
-SideEffects: RunOnce can retire verified originals 72 hours after Sonarr verification.
+SideEffects: RunOnce can retire verified originals 72 hours after placement in Final.
 Recovery: Retain the original media and reconcile its journal.
 #>
 #requires -Version 7.0
 # Shared policy functions. No actions on dot-source.
+function Get-HEVCHardlinks([string]$Path) {
+    if (!('HEVC.Hardlinks' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace HEVC {
+    public static class Hardlinks {
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        static extern IntPtr FindFirstFileNameW(string path, uint flags, ref uint length, StringBuilder name);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        static extern bool FindNextFileNameW(IntPtr handle, ref uint length, StringBuilder name);
+        [DllImport("kernel32.dll")]
+        static extern bool FindClose(IntPtr handle);
+
+        public static string[] List(string path) {
+            var names = new List<string>();
+            var name = new StringBuilder(32768);
+            uint length = (uint)name.Capacity;
+            var handle = FindFirstFileNameW(@"\\?\" + path, 0, ref length, name);
+            if (handle == new IntPtr(-1)) throw new Win32Exception();
+            try {
+                do {
+                    names.Add(name.ToString());
+                    length = (uint)name.Capacity;
+                } while (FindNextFileNameW(handle, ref length, name));
+                int error = Marshal.GetLastWin32Error();
+                if (error != 38) throw new Win32Exception(error); // ERROR_HANDLE_EOF
+                return names.ToArray();
+            } finally { FindClose(handle); }
+        }
+    }
+}
+'@
+    }
+    [HEVC.Hardlinks]::List([IO.Path]::GetFullPath($Path))
+}
+
 function Test-HEVCRejection($Manifest) {
     if ($Manifest.Status -cne 'FAILED_REVIEW_REQUIRED') {return $false}
     if ($Manifest.Error -cmatch '^Savings less than 10 percent: (-?[0-9]+(?:\.[0-9]+)?)%$') {
@@ -122,7 +163,7 @@ function RP-RemuxDue($Receipt,$Proof,[datetimeoffset]$Now){
     }
     RP-Require ($null -ne $last -and $last.State -ceq 'CONFIRMED' -and $last.EpisodeFileId -eq $Proof.EpisodeFileId -and
         $last.Path -ieq $Receipt.Torrent -and [datetimeoffset]$last.WhenUtc -ge [datetimeoffset]$Proof.VerifiedUtc) 'Remux cleanup is not confirmed'
-    return ([datetimeoffset]$last.WhenUtc -le $Now.AddHours(-72))
+    return Test-PlacementExpiry $Receipt $Now
 }
 
 function RP-VerifiedHash($Receipt){
@@ -166,18 +207,39 @@ function RP-AssertAvailable([int]$tvdb) {
     RP-Require ($LASTEXITCODE -eq 0 -and $result -ceq 'available') 'Seerr has not confirmed series availability'
 }
 
+function Test-PlacementExpiry($Receipt,[datetimeoffset]$Now) {
+    # Older receipts lack the placement instant. Use the first known post-replacement timestamp.
+    $placed=if($Receipt.PSObject.Properties['PlacedUtc']){$Receipt.PlacedUtc}
+        elseif($Receipt.PSObject.Properties['Rescan']){$Receipt.Rescan.RequestedUtc}
+        elseif($Receipt.PSObject.Properties['UpdatedUtc']){$Receipt.UpdatedUtc}
+    return ($placed -and [datetimeoffset]$placed -ge [datetimeoffset]$Receipt.TimeUtc -and
+            ([datetimeoffset]$placed).AddHours(72) -le $Now)
+}
+
 function Test-MemberExpiry($Receipt,[datetimeoffset]$Now) {
     if($Receipt.Status -ne 'LIBRARY_VERIFIED' -or $Receipt.Action -notin 'Use encode','Use remux' -or
         $Receipt.PSObject.Properties['Retirement'] -or !$Receipt.Backup -or !$Receipt.LibraryVerifiedUtc -or !$Receipt.TimeUtc){return $false}
-    $verified=[datetimeoffset]$Receipt.LibraryVerifiedUtc
-    return ($verified -ge [datetimeoffset]$Receipt.TimeUtc -and $verified -le $Now.AddHours(-72))
+    return Test-PlacementExpiry $Receipt $Now
 }
 
 function RP-Expired($Receipt,[datetimeoffset]$Now) {
     if($Receipt.Status -ne 'COMMITTED' -or !$Receipt.SonarrVerifiedUtc -or !$Receipt.TimeUtc){return $false}
-    $verified=[datetimeoffset]$Receipt.SonarrVerifiedUtc
-    $committed=[datetimeoffset]$Receipt.TimeUtc
-    return ($verified -ge $committed -and $verified -le $Now.AddHours(-72))
+    return Test-PlacementExpiry $Receipt $Now
+}
+
+function Register-HEVCExpiry([string]$Key,[datetimeoffset]$PlacedUtc) {
+    RP-Require ($Key -cmatch '\A([1-9][0-9]*|[a-f0-9]{40}/[0-9]+)\z') 'Invalid expiry key'
+    $due=$PlacedUtc.AddHours(72).LocalDateTime
+    # Task Scheduler stores whole seconds. Never round the deadline down.
+    if($due.Ticks % [timespan]::TicksPerSecond){$due=$due.AddSeconds(1)}
+    $trigger=New-ScheduledTaskTrigger -Once -At $due
+    $trigger.EndBoundary=$due.AddDays(2).ToString('s')
+    $settings=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 144 -RestartInterval (New-TimeSpan -Minutes 5) -DeleteExpiredTaskAfter (New-TimeSpan -Hours 1)
+    $script=Join-Path $PSScriptRoot 'Invoke-HEVCUnattended.ps1'
+    $argsLine='-NoProfile -NonInteractive -WindowStyle Hidden -File "'+$script+'" -Mode Expire -ExpiryKey '+$Key+' -AuthorizeLibraryReplacement'
+    $action=New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'pwsh.exe') -Argument $argsLine
+    $principal=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -Principal $principal -TaskPath '\HomeLab\Media\HEVC\' -TaskName ('Retire-'+$Key.Replace('/','-')) -Trigger $trigger -Settings $settings -Action $action -ErrorAction Stop | Out-Null
 }
 
 # Called only after Verify-Completed has matched the journal, manifest and replacement.
@@ -202,7 +264,7 @@ function RP-ReviewExpiry($Entry,$Historical,[bool]$Apply) {
     $remux=RP-Remux $r
     if($remux){
         RP-Require ($null -eq $Historical) 'Reconcile superseded remux before retirement'
-        if(!(RP-RemuxDue $r $remux ([datetimeoffset]::UtcNow))){Log "HOLD remux ID=$id within 72 hours of confirmed cleanup";return}
+        if(!(RP-RemuxDue $r $remux ([datetimeoffset]::UtcNow))){Log "HOLD remux ID=$id pending placement deadline";return}
         $expected=$remux.OutputSHA256
     }
     if($null -ne $Historical){
@@ -227,7 +289,7 @@ function RP-ReviewExpiry($Entry,$Historical,[bool]$Apply) {
     $bytes=(Get-Item -LiteralPath $r.Backup).Length
     Log "ROLLBACK expired ID=$id replacement=$currentId bytes=$bytes apply=$Apply"
     if(!$Apply){return}
-    RP-Require ($script:Held -and $Mode -eq 'RunOnce' -and $AuthorizeLibraryReplacement.IsPresent) 'Controller approval required'
+    RP-Require ($script:Held -and $Mode -in 'RunOnce','Expire' -and $AuthorizeLibraryReplacement.IsPresent) 'Controller approval required'
     RP-Require ((RP-Hash $r.Backup) -ieq $r.OriginalHash -and (RP-Hash $currentPath) -ieq $expected -and (RP-Hash $Entry.File) -eq $receiptHash) 'Retirement evidence changed'
     Assert-MaintenanceBoundary
     $proof=[ordered]@{State='INTENT';WhenUtc=[datetime]::UtcNow.ToString('o');ReceiptPath=$Entry.File;ReceiptSHA256=$receiptHash;Bytes=$bytes;CurrentId=$currentId;CurrentPath=$currentPath;CurrentSHA256=$expected}

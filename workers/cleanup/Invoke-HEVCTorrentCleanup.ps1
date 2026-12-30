@@ -548,8 +548,8 @@ function Get-RetainedOriginal($M,$Record,[int]$Id) {
     RP-Safe $M.Original 'F:\Media\Final\TV Shows'
     RP-Safe $M.TorrentDownload 'F:\Media\Torrenting\Seerr\Complete\sonarr'
     RP-Safe (Join-Path $Stages "$Id\Result.json") $Stages
-    $links=@(& fsutil.exe hardlink list $M.Original)
-    Require ($LASTEXITCODE -eq 0 -and $links.Count -eq 2 -and $links -contains $M.Original.Substring(2) -and $links -contains $M.TorrentDownload.Substring(2)) 'Expected exactly the original library and torrent links'
+    $links=@(Get-HEVCHardlinks $M.Original)
+    Require ($links.Count -eq 2 -and $links -contains $M.Original.Substring(2) -and $links -contains $M.TorrentDownload.Substring(2)) 'Expected exactly the original library and torrent links'
     . (Join-Path $PSScriptRoot 'HEVCStreamPolicy.ps1')
     $probe=Get-HEVCMediaProbe $M.Original
     Require (@(Get-HEVCStreams $probe).Count -eq $probe.streams.Count) 'Original requires a language remux before cleanup'
@@ -703,8 +703,8 @@ function CheckCandidate([object]$M,[object[]]$Torrents,[object[]]$SonarrFiles,[h
     Require ([int64]$sonarrFile.size -eq (Get-Item -LiteralPath ([string]$r.Library)).Length) "ID $id Sonarr file size stale"
     # A hardcoded codec check is not authoritative across Sonarr versions, so confirm media by ffprobe.
     $video=@(& ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of default=noprint_wrappers=1:nokey=1 -i ([string]$r.Library) 2>$null)
-    $expectedCodec=if($keepOriginal){'h264'}else{'hevc'}
-    Require ($LASTEXITCODE -eq 0 -and $video.Count -eq 1 -and $video[0] -eq $expectedCodec) "ID $id unexpected library codec"
+    Require ($LASTEXITCODE -eq 0 -and $video.Count -eq 1 -and $video[0] -and
+        (($video[0] -eq 'hevc') -ne $keepOriginal)) "ID $id unexpected library codec"
     Require (@($SonarrFiles | Where-Object {try {Same (LocalPath ([string]$_.path)) ([string]$r.Torrent)}catch{$false}}).Count -eq 0) "ID $id torrent download is still a Sonarr library file"
     Require ($t.state -eq 'stoppedUP' -and !$t.force_start -and !$t.auto_tmm) "ID $id requires a stopped, manually located torrent"
     Require ([double]$t.progress -le 1.000001) "ID $id progress invalid"
@@ -1014,6 +1014,10 @@ try {
             $t=@($torrents | Where-Object {[string]$_.hash -ieq $torrentHash})
             if($t.Count -eq 0){Log "SKIP ID=$($m.EpisodeFileId): original torrent is not in qBittorrent";continue}
             if($t.Count -ne 1){Log "BLOCKED ID=$($m.EpisodeFileId): torrent hash not unique";continue}
+            if ($sonarrFiles.id -notcontains [int]$m.EpisodeFileId) {
+                Log "HOLD ID=$($m.EpisodeFileId): historical file no longer owned by Sonarr, retain torrent"
+                continue
+            }
             $tor=$t[0]
             $added=[int64]$tor.added_on
             if($added -le 0){Log "BLOCKED ID=$($m.EpisodeFileId): torrent added_on missing";continue}

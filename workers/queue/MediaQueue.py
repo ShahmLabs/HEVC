@@ -124,7 +124,9 @@ def check_library(conn, final, identity, media):
     if (entry["externalServiceId"] != title_id
             or (entry["jellyfinMediaId"] or "").replace("-", "").lower() != title.replace("-", "").lower()):
         return "Seerr library link mismatch", item, ""
-    if entry["openRequests"] or (not movie and entry["seasons"].count(season) != 1):
+    # Seerr omits specials from season requests. Require an exact episode provider match instead.
+    special = season == 0 and entry.get("hasSpecials") == 0 and result == "Matched"
+    if entry["openRequests"] or (not movie and not special and entry["seasons"].count(season) != 1):
         return "Seerr request or season unresolved", item, ""
     return result, item, streams[0][0]
 

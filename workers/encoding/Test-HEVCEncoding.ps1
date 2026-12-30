@@ -179,9 +179,7 @@ function Connect-Services([switch]$SaveCredential) {
     }
 }
 function Get-HardlinkPaths([string]$Path) {
-    $lines = @(& fsutil hardlink list $Path 2>&1)
-    Require ($LASTEXITCODE -eq 0) "Could not inspect hardlinks: $Path"
-    return @($lines | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_.StartsWith('\Media\',[StringComparison]::OrdinalIgnoreCase) })
+    Get-HEVCHardlinks $Path
 }
 . (Join-Path $PSScriptRoot 'HEVCRollbackPolicy.ps1')
 function Probe-Media([string]$Path) {
@@ -280,7 +278,7 @@ function Get-Candidates {
         if (@($streams | Where-Object { $_.codec_type -notin @('video','audio','subtitle','attachment') }).Count -gt 0) { continue }
         if (@($streams | Where-Object { $_.codec_type -eq 'audio' }).Count -lt 1) { continue }
         $video = @($streams | Where-Object { $_.codec_type -eq 'video' })[0]
-        if ([string]$video.codec_name -ne 'h264') { continue }
+        if (!$video.codec_name -or $video.codec_name -eq 'hevc' -or (Test-HEVCAmbiguousTracks $probe)) { continue }
         if ([int]$video.width -le 0 -or [int]$video.height -le 0) { continue }
         $candidates.Add([pscustomobject]@{
             EpisodeFileId = [int]$matches[0].id
@@ -416,7 +414,7 @@ function Invoke-ValidatedEncode($Candidate,$SourceHash,$working,$status) {
     $target = $status.EncodedFile
     $before = Probe-Media $Candidate.Source
     $videos = @($before.streams | Where-Object codec_type -eq 'video')
-    Require ($videos.Count -eq 1 -and $videos[0].codec_name -eq 'h264' -and !$videos[0].disposition.attached_pic) 'Expected one playable H.264 video'
+    Require ($videos.Count -eq 1 -and $videos[0].codec_name -and $videos[0].codec_name -ne 'hevc' -and !$videos[0].disposition.attached_pic) 'Expected one playable non-HEVC video'
     $streamMaps = foreach($stream in (Get-HEVCStreams $before)) { '-map'; "0:$($stream.index)" }
     $encodeArgs = @('-hide_banner','-nostdin','-nostats','-loglevel','warning','-n','-threads','12','-i',$Candidate.Source) + $streamMaps + @('-map_metadata','0','-map_chapters','0','-c','copy','-c:v:0','libx265','-preset','medium','-crf','18','-pix_fmt','yuv420p10le','-threads:v:0','12','-x265-params','pools=12','-max_muxing_queue_size','4096',$target)
     Write-Host "ENCODING: $($Candidate.Source)"
@@ -682,7 +680,7 @@ function Invoke-Run([switch]$PreviewOnly) {
     try {
         $acquired = $mutex.WaitOne(0)
         Require $acquired 'Another media HEVC worker is already running'
-        foreach ($exe in @('ffmpeg','ffprobe','fsutil')) { Require ($null -ne (Get-Command $exe -ErrorAction SilentlyContinue)) "Missing $exe" }
+        foreach ($exe in @('ffmpeg','ffprobe')) { Require ($null -ne (Get-Command $exe -ErrorAction SilentlyContinue)) "Missing $exe" }
         if ($MemberKey -or $NextMember) {
             Invoke-MemberStage -Key $MemberKey -PreviewOnly:$PreviewOnly -SelectNext:$NextMember
             return
@@ -694,7 +692,7 @@ function Invoke-Run([switch]$PreviewOnly) {
         $reportPath = Join-Path $ReportRoot ('Eligibility-'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'.json')
         $report | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath $reportPath -Encoding utf8
         $report | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath (Join-Path $ReportRoot 'Latest.json') -Encoding utf8
-        Write-Host "Eligible H.264 library files with stopped, limit-met torrent: $($candidates.Count)"
+        Write-Host "Eligible non-HEVC library files with stopped, limit-met torrent: $($candidates.Count)"
         foreach ($item in $candidates) { Write-Host "  EpisodeFile=$($item.EpisodeFileId), $($item.ShareLimitEvidence), $($item.TorrentName)" }
         Write-Host "Report: $reportPath"
         if (-not $PreviewOnly) {
