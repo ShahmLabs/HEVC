@@ -47,10 +47,26 @@ function Invoke-HEVCBackgroundChild([string]$File,[string[]]$Arguments,[scriptbl
 }
 
 function Test-HEVCMemoryAvailable {
-    # Reserve an additional 2 GiB of headroom before admitting another encode.
+    $minimumMiB = 6144
+    $snapshot = Join-Path $env:LOCALAPPDATA 'HomeLab\Coordinator\status.json'
+    if (Test-Path -LiteralPath $snapshot -PathType Leaf) {
+        try {
+            $state = Get-Content -LiteralPath $snapshot -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            $age = [datetime]::UtcNow - ([datetime]$state.at).ToUniversalTime()
+            if ($age.TotalSeconds -ge 0 -and $age.TotalSeconds -lt 180) {
+                if ($state.gaming -eq $true -or $state.checks.'Host/Assistant router'.Detail -eq 'busy') {
+                    Write-Host 'DEFERRED: game or interactive inference active'
+                    return $false
+                }
+                if ($state.large -eq $true) { $minimumMiB = 8192 }
+            }
+        } catch {
+            Write-Verbose 'HLV unavailable. Using the local memory threshold.'
+        }
+    }
     $available=[long](Get-CimInstance Win32_OperatingSystem -Property FreePhysicalMemory -ErrorAction Stop).FreePhysicalMemory * 1KB
-    if ($available -lt 6GB) {
-        Write-Host "DEFERRED: only $([math]::Floor($available/1MB)) MiB available, need 6144 MiB before encoding"
+    if ($available -lt $minimumMiB * 1MB) {
+        Write-Host "DEFERRED: only $([math]::Floor($available/1MB)) MiB available, need $minimumMiB MiB before encoding"
         return $false
     }
     return $true
