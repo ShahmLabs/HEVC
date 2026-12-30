@@ -143,6 +143,9 @@ function Invoke-Child([string]$File,[string[]]$Arguments) {
     Log "CHILD COMPLETE: exit=$childExit duration=$($timer.Elapsed)"
 
     Assert ($childExit -eq 0) "Child failed with exit $childExit : $File"
+    if ($File -eq $Worker -and $output -ccontains 'DEFERRED: AWAC HEVC admission closed') {
+        throw 'HEVC_ADMISSION_DEFERRED'
+    }
     return $output.ToArray()
 }
 # HEVC_SONARR_READ_RETRY_B1: GET only. Never retry a modifying operation.
@@ -1278,6 +1281,10 @@ try {
     if ($_.Exception.Message -ceq 'MEDIA_MAINTENANCE_DRAIN_REQUESTED' -or
         ($_.Exception.Message -ceq "Child failed with exit 75 : $Worker" -and (Test-MaintenanceDrain))) {
         Log 'DRAINED: maintenance request acknowledged at a transaction boundary'
+        return
+    }
+    if ($_.Exception.Message -ceq 'HEVC_ADMISSION_DEFERRED') {
+        Log 'DEFERRED: HEVC admission closed. Retry on the next scheduled run.'
         return
     }
     if ($_.Exception.Message -ceq 'Another unattended coordinator is already running') {
